@@ -1,0 +1,12 @@
+{
+  "id": "com.projectcerebrum.medievaldynasty",
+  "name": "Project Cerebrum",
+  "version": "0.1.0",
+  "minLonghouseVersion": "1.5.0",
+  "author": "Project Cerebrum Team",
+  "description": "Dynamic LLM-powered conversations with memory for NPCs in Medieval Dynasty.",
+  "dependencies": [],
+  "loadPriority": 100,
+  "entryAssembly": "Cerebrum.Mod.dll",
+  "entryType": "Cerebrum.Mod.CerebrumModEntry"
+}

@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Cerebrum.Core</RootNamespace>
+    <AssemblyName>Cerebrum.Core</AssemblyName>
+  </PropertyGroup>
+</Project>

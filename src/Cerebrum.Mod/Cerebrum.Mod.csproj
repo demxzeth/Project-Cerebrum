@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Cerebrum.Mod</RootNamespace>
+    <AssemblyName>Cerebrum.Mod</AssemblyName>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Cerebrum.Core\Cerebrum.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="Longhouse.Core">
+      <HintPath>$(LonghouseRuntimeDir)\Longhouse.Core.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Longhouse.Butter">
+      <HintPath>$(LonghouseRuntimeDir)\Longhouse.Butter.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Longhouse.Patching">
+      <HintPath>$(LonghouseRuntimeDir)\Longhouse.Patching.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Longhouse.UE5">
+      <HintPath>$(LonghouseRuntimeDir)\Longhouse.UE5.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Longhouse.Interop">
+      <HintPath>$(LonghouseRuntimeDir)\Longhouse.Interop.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Longhouse.Game">
+      <HintPath>$(LonghouseRuntimeDir)\Longhouse.Game.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+  <ItemGroup>
+    <None Update="mod.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+</Project>
