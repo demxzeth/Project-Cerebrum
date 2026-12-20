@@ -1013,7 +1013,7 @@ public sealed class UmgDialogueButtonInjector
             return 0;
         }
 
-        // Prefer Longhouse v1.5.0 native UObject.CreateWidget API.
+        // Prefer Longhouse v0.2.0 native UObject.CreateWidget API.
         UObject? created = UObject.CreateWidget(new UObject(worldContextPtr), replyCls);
         if (created != null && created.IsValid)
         {

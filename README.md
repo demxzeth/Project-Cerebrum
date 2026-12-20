@@ -4,8 +4,8 @@ Dynamic LLM-powered conversations, persistent per-NPC JSON memory, gameplay tool
 
 ## Requirements
 
-- **Medieval Dynasty** (UE 4.27)
-- **Longhouse** `v1.5.0+`
+- **Medieval Dynasty** (UE 4.27) — versions **2.1.1.2** and **2.7.0.5** are both supported by this build
+- **Longhouse** `v0.2.0+`
 - **.NET 8.0** runtime / SDK (for building from source)
 - An OpenAI-compatible LLM endpoint (Ollama, LM Studio, OpenAI, DeepSeek, OpenRouter, Groq, Gemini) or local **Antigravity CLI** (`agy.exe`)
 
@@ -19,11 +19,11 @@ Dynamic LLM-powered conversations, persistent per-NPC JSON memory, gameplay tool
    ```
 2. Or deploy directly into your game's `Binaries\Win64` folder:
    ```powershell
-   powershell -ExecutionPolicy Bypass -File tools/deploy.ps1 -Configuration Release -Platform x64 -CopyToGame -GameBinDir "Y:\Medieval Dynasty\Medieval_Dynasty\Binaries\Win64"
+   powershell -ExecutionPolicy Bypass -File tools/deploy.ps1 -Configuration Release -Platform x64 -CopyToGame -GameBinDir "<GameDir>\Medieval_Dynasty\Binaries\Win64"
    ```
 3. You can also set the `LONGHOUSE_RUNTIME_DIR` environment variable if Longhouse is not located at `Y:\Longhouse\dist\Longhouse\Runtime`.
 
-The deployed folder `Longhouse\Mods\ProjectCerebrum\` contains:
+The deployed folder `Mods\ProjectCerebrum\` (inside the game's `Binaries\Win64`) contains:
 - `Cerebrum.Mod.dll`
 - `Cerebrum.Core.dll`
 - `mod.json`
@@ -60,7 +60,7 @@ Vanilla dialogue reply buttons remain active whenever free-text mode is off.
 
 ## Data & Logs Location
 
-All runtime data is stored inside `<GameBinDir>\Longhouse\Mods\ProjectCerebrum\`:
+All runtime data is stored inside `<GameBinDir>\Mods\ProjectCerebrum\`:
 
 - `config.json` — mod configuration
 - `prompts.json` — editable system prompt & age speech rules
@@ -72,7 +72,7 @@ All runtime data is stored inside `<GameBinDir>\Longhouse\Mods\ProjectCerebrum\`
 
 ## Troubleshooting
 
-- **Button `[PC] - Диалог` does not appear**: Verify Longhouse `v1.5.0+` is installed and check `cerebrum.log` for `UI_Dialogue_C Construct detected` and the `UeCompatibility` widget check.
+- **Button `[PC] - Диалог` does not appear**: Verify Longhouse `v0.2.0+` is installed and check `cerebrum.log` for `UI_Dialogue_C Construct detected` and the `UeCompatibility` widget check.
 - **LLM returns fallback replies**: Check `cerebrum.log` for endpoint URL, HTTP status, or timeout errors; verify Ollama/LM Studio/API key settings in MCM.
 - **Corrupt `config.json`**: If `config.json` has invalid JSON, Cerebrum backs it up to `config.json.corrupt.<timestamp>` and regenerates defaults.
 - **Microphone not working**: Select the specific microphone in MCM `Microphone (STT)` instead of Default, and ensure Windows microphone permissions are enabled.

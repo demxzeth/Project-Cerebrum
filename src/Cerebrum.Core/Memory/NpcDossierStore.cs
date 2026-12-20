@@ -891,7 +891,7 @@ public sealed class NpcDossierStore
         {
             dossier.Coins = 18 + (int)(seed % 28);
             dossier.Inventory.Add(new NpcInventoryItem { RowName = "IronOre", DisplayName = "Iron Ore", Count = 2 + (int)((seed >> 2) % 3) });
-            dossier.Inventory.Add(new NpcInventoryItem { RowName = "Stone", DisplayName = "Stone", Count = 3 + (int)((seed >> 4) % 4) });
+            dossier.Inventory.Add(new NpcInventoryItem { RowName = "Rock", DisplayName = "Rock", Count = 3 + (int)((seed >> 4) % 4) });
             dossier.Inventory.Add(new NpcInventoryItem { RowName = "Firewood", DisplayName = "Firewood", Count = 2 + (int)((seed >> 6) % 3) });
         }
         else if (role.Contains("Merchant", StringComparison.OrdinalIgnoreCase) ||
@@ -910,7 +910,7 @@ public sealed class NpcDossierStore
             dossier.Inventory.Add(new NpcInventoryItem { RowName = "Apple", DisplayName = "Apple", Count = 1 + (int)((seed >> 2) % 3) });
             dossier.Inventory.Add(new NpcInventoryItem { RowName = "Flatbread", DisplayName = "Flatbread", Count = 1 + (int)((seed >> 4) % 2) });
             dossier.Inventory.Add(new NpcInventoryItem { RowName = "Stick", DisplayName = "Stick", Count = 2 + (int)((seed >> 6) % 4) });
-            dossier.Inventory.Add(new NpcInventoryItem { RowName = "Stone", DisplayName = "Stone", Count = 1 + (int)((seed >> 8) % 3) });
+            dossier.Inventory.Add(new NpcInventoryItem { RowName = "Rock", DisplayName = "Rock", Count = 1 + (int)((seed >> 8) % 3) });
         }
 
         dossier.InventoryInitialized = true;

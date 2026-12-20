@@ -71,7 +71,15 @@ Get-ChildItem -Path $DistDir -Recurse -File | ForEach-Object {
 
 if ($CopyToGame -or -not [string]::IsNullOrWhiteSpace($GameBinDir)) {
     if ([string]::IsNullOrWhiteSpace($GameBinDir)) {
-        $GameBinDir = "Y:\Medieval Dynasty\Medieval_Dynasty\Binaries\Win64"
+        # Prefer the 2.7.0.5 install when present; fall back to the 2.1.1.2 install.
+        $candidates = @(
+            "Y:\Medieval Dynasty2705\Medieval_Dynasty\Binaries\Win64",
+            "Y:\Medieval Dynasty\Medieval_Dynasty\Binaries\Win64"
+        )
+        $GameBinDir = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+        if ([string]::IsNullOrWhiteSpace($GameBinDir)) {
+            $GameBinDir = $candidates[0]
+        }
     }
 
     if (-not (Test-Path $GameBinDir)) {
