@@ -82,7 +82,7 @@ public sealed class LonghouseGameplayHub
                 : current.TimeOfDay;
 
             string? weatherLabel = weather is not null
-                ? FormatLocalizedWeather(weather, current.Weather)
+                ? FormatLocalizedWeather(weather, dt, current.Weather)
                 : current.Weather;
 
             return current with
@@ -101,11 +101,12 @@ public sealed class LonghouseGameplayHub
         }
     }
 
-    private static string FormatLocalizedWeather(WeatherSnapshot weather, string? fallback)
+    private static string FormatLocalizedWeather(WeatherSnapshot weather, GameDateTime? dt, string? fallback)
     {
+        bool isDaytime = dt is null || (dt.Hour >= 6 && dt.Hour < 20);
         string kindLabel = weather.Kind switch
         {
-            WeatherKind.Clear => "Ясно / Clear",
+            WeatherKind.Clear => isDaytime ? "Солнечно / Sunny" : "Ясно / Clear",
             WeatherKind.Cloudy => "Облачно / Cloudy",
             WeatherKind.Overcast => "Пасмурно / Overcast",
             WeatherKind.Fog => "Туман / Fog",
