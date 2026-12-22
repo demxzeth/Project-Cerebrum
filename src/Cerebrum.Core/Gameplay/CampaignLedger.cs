@@ -1,3 +1,4 @@
+using Cerebrum.Core.Contracts;
 using Cerebrum.Core.Memory;
 
 namespace Cerebrum.Core.Gameplay;
@@ -69,6 +70,7 @@ public sealed class CampaignLedgerData
     public Dictionary<string, BargainRecord> Bargains { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, List<CarriedItemStack>> CarriedItems { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public List<FavorQuestRecord> Favors { get; set; } = new();
+    public List<VillageTaskRecord> ActiveVillageTasks { get; set; } = new();
     public List<LoanRecord> Loans { get; set; } = new();
     public List<VillageIncidentRecord> Incidents { get; set; } = new();
     public HeirUpbringingRecord Heir { get; set; } = new(-999.0, new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase), new List<string>());
@@ -641,12 +643,83 @@ public sealed class CampaignLedger
         }
     }
 
+    public IReadOnlyList<VillageTaskRecord> GetActiveVillageTasks(
+        string? giverNpcId = null,
+        string? recipientNpcId = null) =>
+        Read(data =>
+            data.ActiveVillageTasks
+                .Where(t => !t.Completed)
+                .Where(t => string.IsNullOrWhiteSpace(giverNpcId) ||
+                            string.Equals(t.GiverNpcId, giverNpcId.Trim(), StringComparison.OrdinalIgnoreCase))
+                .Where(t => string.IsNullOrWhiteSpace(recipientNpcId) ||
+                            string.Equals(t.RecipientNpcId, recipientNpcId.Trim(), StringComparison.OrdinalIgnoreCase))
+                .ToList());
+
+    public VillageTaskRecord? GetVillageTaskById(string? taskId)
+    {
+        if (string.IsNullOrWhiteSpace(taskId))
+        {
+            return null;
+        }
+
+        string needle = taskId.Trim();
+        return Read(data => data.ActiveVillageTasks.FirstOrDefault(
+            t => string.Equals(t.TaskId, needle, StringComparison.OrdinalIgnoreCase)));
+    }
+
+    public bool TryAddVillageTask(VillageTaskRecord task)
+    {
+        if (task is null || string.IsNullOrWhiteSpace(task.TaskId))
+        {
+            return false;
+        }
+
+        return Mutate(data =>
+        {
+            bool exists = data.ActiveVillageTasks.Any(
+                t => string.Equals(t.TaskId, task.TaskId, StringComparison.OrdinalIgnoreCase));
+            if (exists)
+            {
+                return false;
+            }
+
+            data.ActiveVillageTasks.Add(task);
+            return true;
+        });
+    }
+
+    public bool MarkVillageTaskCompleted(string taskId, long rumorId, out VillageTaskRecord? completedTask)
+    {
+        VillageTaskRecord? result = null;
+        bool updated = Mutate(data =>
+        {
+            int idx = data.ActiveVillageTasks.FindIndex(
+                t => string.Equals(t.TaskId, taskId, StringComparison.OrdinalIgnoreCase) && !t.Completed);
+            if (idx < 0)
+            {
+                return false;
+            }
+
+            result = data.ActiveVillageTasks[idx] with
+            {
+                Completed = true,
+                RumorId = rumorId > 0 ? rumorId : data.ActiveVillageTasks[idx].RumorId
+            };
+            data.ActiveVillageTasks[idx] = result;
+            return true;
+        });
+
+        completedTask = result;
+        return updated;
+    }
+
     private static void Normalize(CampaignLedgerData data)
     {
         data.DailyGifts ??= new(StringComparer.OrdinalIgnoreCase);
         data.Bargains ??= new(StringComparer.OrdinalIgnoreCase);
         data.CarriedItems ??= new(StringComparer.OrdinalIgnoreCase);
         data.Favors ??= new();
+        data.ActiveVillageTasks ??= new();
         data.Loans ??= new();
         data.Incidents ??= new();
         data.Heir ??= new(-999.0, new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase), new List<string>());

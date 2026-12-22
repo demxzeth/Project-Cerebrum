@@ -9,9 +9,9 @@ namespace Cerebrum.Tests;
 public sealed class AntigravityCliTransportTests
 {
     [Theory]
-    [InlineData(null, "gemini-3.8-flash-high")]
-    [InlineData("", "gemini-3.8-flash-high")]
-    [InlineData("   ", "gemini-3.8-flash-high")]
+    [InlineData(null, "gemini-4-hydrogen-low")]
+    [InlineData("", "gemini-4-hydrogen-low")]
+    [InlineData("   ", "gemini-4-hydrogen-low")]
     [InlineData("gemini-3.8-flash-low", "gemini-3.8-flash-low")]
     [InlineData("gemini-3.8-flash-medium", "gemini-3.8-flash-medium")]
     [InlineData("Gemini-3.8-Flash-High", "gemini-3.8-flash-high")]

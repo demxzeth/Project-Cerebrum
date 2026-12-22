@@ -3,4 +3,8 @@
     <RootNamespace>Cerebrum.Core</RootNamespace>
     <AssemblyName>Cerebrum.Core</AssemblyName>
   </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Cerebrum.Mod" />
+    <InternalsVisibleTo Include="Cerebrum.Tests" />
+  </ItemGroup>
 </Project>

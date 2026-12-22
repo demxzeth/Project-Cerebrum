@@ -221,7 +221,7 @@ public sealed class PromptTemplates
             File.WriteAllText(tempPath, json, Utf8NoBom);
             File.Move(tempPath, filePath, overwrite: true);
         }
-        catch
+        finally
         {
             try
             {
@@ -234,8 +234,6 @@ public sealed class PromptTemplates
             {
                 // Ignore temp cleanup failure.
             }
-
-            throw;
         }
     }
 }

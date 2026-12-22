@@ -36,6 +36,8 @@ public sealed class VanillaActionExecutor
     private readonly CampaignLedger? _ledger;
     private readonly CompanionAndWorldController? _companionController;
     private readonly IMemoryStore? _memoryStore;
+    private readonly RumorService? _rumorService;
+    private readonly IOverlayNotificationService? _overlay;
     private readonly Func<double> _inGameDayProvider;
     private readonly Func<CerebrumConfig> _configSnapshotProvider;
 
@@ -52,7 +54,9 @@ public sealed class VanillaActionExecutor
         CompanionAndWorldController? companionController = null,
         IMemoryStore? memoryStore = null,
         Func<double>? inGameDayProvider = null,
-        Func<CerebrumConfig>? configSnapshotProvider = null)
+        Func<CerebrumConfig>? configSnapshotProvider = null,
+        RumorService? rumorService = null,
+        IOverlayNotificationService? overlay = null)
     {
         _dispatcher = dispatcher ?? throw new ArgumentNullException(nameof(dispatcher));
         _dossierStore = dossierStore ?? throw new ArgumentNullException(nameof(dossierStore));
@@ -62,6 +66,8 @@ public sealed class VanillaActionExecutor
         _ledger = ledger;
         _companionController = companionController;
         _memoryStore = memoryStore;
+        _rumorService = rumorService;
+        _overlay = overlay;
         _inGameDayProvider = inGameDayProvider ?? (() => 1.0);
         _configSnapshotProvider = configSnapshotProvider ?? (() => new CerebrumConfig { Language = _languageProvider() ?? "ru" });
     }
@@ -196,6 +202,8 @@ public sealed class VanillaActionExecutor
                 ToolCallParser.ResolveIncidentTool => ExecuteResolveIncident(toolCall),
                 ToolCallParser.ConditionalRecruitTool => ExecuteConditionalRecruit(npc, toolCall),
                 ToolCallParser.MentorHeirTool => ExecuteMentorHeir(npc, toolCall),
+                "accept_village_task" => ExecuteAcceptVillageTask(npc, toolCall),
+                "complete_village_task" => ExecuteCompleteVillageTask(npc, toolCall),
                 _ => new ToolExecutionResult(toolCall.Name, false, S("ToolUnknownAction", toolCall.Name))
             };
         }
@@ -411,6 +419,11 @@ public sealed class VanillaActionExecutor
                 rowName,
                 count,
                 playerToNpc: true);
+            if (transferred)
+            {
+                _overlay?.ShowToast(S("ToolItemTaken", displayName, count), OverlayToastSeverity.Info, 5f);
+            }
+
             return new ToolExecutionResult(
                 toolCall.Name,
                 transferred,
@@ -421,6 +434,11 @@ public sealed class VanillaActionExecutor
         if (ok && _dossierStore.IsInitialized && !IsEphemeralNpcId(npc.NpcId))
         {
             _dossierStore.AddNpcItem(npc, rowName, displayName, count);
+        }
+
+        if (ok)
+        {
+            _overlay?.ShowToast(S("ToolItemTaken", displayName, count), OverlayToastSeverity.Info, 5f);
         }
 
         return new ToolExecutionResult(toolCall.Name, ok, ok ? S("ToolItemTaken", displayName, count) : S("ToolItemNotFound", displayName));
@@ -518,7 +536,7 @@ public sealed class VanillaActionExecutor
 
         pct = Math.Clamp(pct, -25, 35);
         float buyMult = 1.0f + (pct / 100.0f);
-        float sellMult = Math.Clamp(1.0f - (pct / 200.0f), 0.75f, 1.25f);
+        float sellMult = Math.Clamp(1.0f - (pct / 100.0f), 0.65f, 1.35f);
         double expires = _inGameDayProvider() + 1.0;
 
         _ledger.SetBargain(npc.NpcId, buyMult, sellMult, expires);
@@ -533,7 +551,12 @@ public sealed class VanillaActionExecutor
             _activeTradeModifiers[npc.NpcId] = _gameplayHub.Trade.SetTemporaryPriceModifier(buyMult, sellMult, npc.ActorPtr);
         }
 
+        bool ru = CerebrumStrings.IsRussian(_languageProvider());
         string sign = pct >= 0 ? "+" : string.Empty;
+        string toast = pct < 0
+            ? (ru ? $"Скидка {pct}% у торговца" : $"Merchant discount {pct}%")
+            : (ru ? $"Наценка {sign}{pct}% у торговца" : $"Merchant markup {sign}{pct}%");
+        _overlay?.ShowToast(toast, pct <= 0 ? OverlayToastSeverity.Info : OverlayToastSeverity.Warning, 6f);
         return new ToolExecutionResult(toolCall.Name, true, S("ToolBargainApplied", $"{sign}{pct}"));
     }
 
@@ -613,11 +636,6 @@ public sealed class VanillaActionExecutor
             return new ToolExecutionResult(toolCall.Name, false, S("ActionFailed"));
         }
 
-        if (_gameplayHub.NpcAnimation.IsUsingFurnitureOrWorkstation(npc.ActorPtr))
-        {
-            return new ToolExecutionResult(toolCall.Name, false, S("ActionFailed"));
-        }
-
         string raw = toolCall.Arguments.TryGetValue("emote", out string? e) ? e.Trim().ToLowerInvariant() : "nod";
         NpcEmoteKind kind = raw switch
         {
@@ -632,8 +650,192 @@ public sealed class VanillaActionExecutor
             _ => NpcEmoteKind.Nod
         };
 
-        bool ok = _gameplayHub.NpcAnimation.PlayEmote(npc.ActorPtr, kind);
-        return new ToolExecutionResult(toolCall.Name, ok, ok ? S("ToolEmotePlayed", npc.DisplayName, raw) : S("ActionFailed"));
+        bool ok = _gameplayHub.NpcAnimation.PlayNpcEmote(npc.ActorPtr, kind, out string diagnosticReason);
+        if (!ok)
+        {
+            _logger.Warn($"[Cerebrum][Emote] PlayNpcEmote failed for '{npc.DisplayName}' ({raw}): {diagnosticReason}");
+        }
+
+        return new ToolExecutionResult(
+            toolCall.Name,
+            ok,
+            ok ? S("ToolEmotePlayed", npc.DisplayName, raw) : S("ActionFailed"));
+    }
+
+    private ToolExecutionResult ExecuteAcceptVillageTask(NpcProfile npc, ToolCallRequest toolCall)
+    {
+        if (!_configSnapshotProvider().EnableDynamicQuestsAndLoans)
+        {
+            return new ToolExecutionResult(toolCall.Name, false, S("ToolFeatureDisabled"));
+        }
+
+        if (_ledger is null || !_dossierStore.IsInitialized)
+        {
+            return new ToolExecutionResult(toolCall.Name, false, S("ActionFailed"));
+        }
+
+        string recipientId = toolCall.Arguments.TryGetValue("recipient_npc_id", out string? rId) && !string.IsNullOrWhiteSpace(rId)
+            ? rId.Trim()
+            : npc.NpcId;
+        string recipientName = (toolCall.Arguments.TryGetValue("recipient_name", out string? rName) && !string.IsNullOrWhiteSpace(rName))
+            ? rName.Trim()
+            : (toolCall.Arguments.TryGetValue("recipient", out string? rFallback) && !string.IsNullOrWhiteSpace(rFallback))
+                ? rFallback.Trim()
+                : npc.DisplayName;
+        string recipientRole = toolCall.Arguments.TryGetValue("recipient_role", out string? rRole) && !string.IsNullOrWhiteSpace(rRole)
+            ? rRole.Trim()
+            : npc.RoleOrOccupation;
+
+        if (!string.Equals(recipientName, npc.DisplayName, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(recipientId, npc.NpcId, StringComparison.OrdinalIgnoreCase) &&
+            _gameplayHub?.Npc is not null)
+        {
+            try
+            {
+                NpcSnapshot? match = _gameplayHub.Npc.FindNearbyNpcs(radiusMeters: 80f).FirstOrDefault(n =>
+                    !string.IsNullOrWhiteSpace(n.DisplayName) &&
+                    n.DisplayName.Contains(recipientName, StringComparison.OrdinalIgnoreCase));
+                if (match is not null)
+                {
+                    recipientId = NpcDossierStore.BuildReadableNpcId(match.PersistentNpcId, match.DisplayName);
+                    recipientName = match.DisplayName;
+                    if (!string.IsNullOrWhiteSpace(match.Role))
+                    {
+                        recipientRole = match.Role;
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore transient nearby NPC lookup failure.
+            }
+        }
+        string? resourceName = toolCall.Arguments.TryGetValue("resource", out string? res) && !string.IsNullOrWhiteSpace(res)
+            ? res.Trim()
+            : null;
+        int count = toolCall.Arguments.TryGetValue("count", out string? cRaw) && int.TryParse(cRaw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int pc)
+            ? pc
+            : 0;
+        int days = toolCall.Arguments.TryGetValue("days", out string? dRaw) && int.TryParse(dRaw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int pd)
+            ? pd
+            : 3;
+
+        string? missingSummary = null;
+        try
+        {
+            IReadOnlyList<string>? missing = _gameplayHub?.Village?.GetPlayerVillageOverview()?.MissingSummary;
+            if (missing is { Count: > 0 })
+            {
+                missingSummary = string.Join("; ", missing);
+            }
+        }
+        catch
+        {
+            // Ignore transient village overview error.
+        }
+
+        var taskService = new VillageTaskService(_ledger, _dossierStore, _rumorService);
+        bool ok = taskService.TryCreateTaskFromVillageDeficit(
+            giverNpcId: npc.NpcId,
+            giverName: npc.DisplayName,
+            recipientNpcId: recipientId,
+            recipientName: recipientName,
+            recipientRole: recipientRole,
+            missingSummary: missingSummary,
+            currentInGameDay: _inGameDayProvider(),
+            createdTask: out VillageTaskRecord? created,
+            durationDays: days,
+            overrideResourceName: resourceName,
+            overrideRequiredCount: count);
+
+        if (!ok || created is null)
+        {
+            return new ToolExecutionResult(toolCall.Name, false, S("ActionFailed"));
+        }
+
+        bool isRu = CerebrumStrings.IsRussian(_languageProvider());
+        string msg = isRu
+            ? $"Поручение принято: принести {created.ResourceName} x{created.RequiredCount} для {created.RecipientName} (без золота, за уважение и настрой деревни)."
+            : $"Village task accepted: deliver {created.ResourceName} x{created.RequiredCount} to {created.RecipientName} (no gold, boosts relations and village mood).";
+        _overlay?.ShowToast(msg, OverlayToastSeverity.Info, 8f);
+        return new ToolExecutionResult(toolCall.Name, true, msg);
+    }
+
+    private ToolExecutionResult ExecuteCompleteVillageTask(NpcProfile npc, ToolCallRequest toolCall)
+    {
+        if (!_configSnapshotProvider().EnableDynamicQuestsAndLoans)
+        {
+            return new ToolExecutionResult(toolCall.Name, false, S("ToolFeatureDisabled"));
+        }
+
+        if (_ledger is null || _gameplayHub?.Inventory is null || !_dossierStore.IsInitialized)
+        {
+            return new ToolExecutionResult(toolCall.Name, false, S("ActionFailed"));
+        }
+
+        string? requestedTaskId = toolCall.Arguments.TryGetValue("task_id", out string? tid) && !string.IsNullOrWhiteSpace(tid)
+            ? tid.Trim()
+            : null;
+
+        VillageTaskRecord? task = requestedTaskId is not null
+            ? _ledger.GetVillageTaskById(requestedTaskId)
+            : _ledger.GetActiveVillageTasks().FirstOrDefault(
+                t => string.Equals(t.GiverNpcId, npc.NpcId, StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(t.RecipientNpcId, npc.NpcId, StringComparison.OrdinalIgnoreCase));
+
+        if (task is null || task.Completed)
+        {
+            return new ToolExecutionResult(toolCall.Name, false, S("ActionFailed"));
+        }
+
+        ItemDefinition? def = _gameplayHub.ItemCatalog?.FindByNameOrAlias(task.ResourceName);
+        string rowName = def?.RowName ?? task.ResourceName;
+        string displayName = def?.DisplayName ?? task.ResourceName;
+
+        string? matchedRow = FindInventoryItemKeyWithSynonyms(rowName, task.RequiredCount);
+        if (matchedRow is null)
+        {
+            return new ToolExecutionResult(toolCall.Name, false, S("ToolFavorMissingItems", displayName, task.RequiredCount));
+        }
+
+        if (!_gameplayHub.Inventory.TryTakeItemFromPlayer(matchedRow, task.RequiredCount))
+        {
+            return new ToolExecutionResult(toolCall.Name, false, S("ToolFavorMissingItems", displayName, task.RequiredCount));
+        }
+
+        var taskService = new VillageTaskService(_ledger, _dossierStore, _rumorService);
+        bool isRu = CerebrumStrings.IsRussian(_languageProvider());
+        bool completedOk = taskService.CompleteTaskAndSpreadRumor(
+            task.TaskId,
+            npc.Settlement,
+            _inGameDayProvider(),
+            out _,
+            out _,
+            isRussian: isRu);
+
+        if (!completedOk)
+        {
+            _ = _gameplayHub.Inventory.TryGiveItemToPlayer(matchedRow, task.RequiredCount);
+            return new ToolExecutionResult(toolCall.Name, false, S("ActionFailed"));
+        }
+
+        if (npc.ActorPtr != 0 && _gameplayHub.Npc is not null)
+        {
+            try
+            {
+                _gameplayHub.Npc.SetMood(npc.ActorPtr, Math.Clamp(npc.Mood + VillageTaskService.GiverMoodBonus, -100, 100));
+            }
+            catch
+            {
+                // Ignore transient UE4 mood write error.
+            }
+        }
+
+        string msg = isRu
+            ? $"Поручение выполнено! Доставлено {displayName} x{task.RequiredCount}. +{VillageTaskService.GiverRelationBonus} отношений, +{VillageTaskService.GiverMoodBonus} настроения и слух по деревне."
+            : $"Village task completed! Delivered {displayName} x{task.RequiredCount}. +{VillageTaskService.GiverRelationBonus} relation, +{VillageTaskService.GiverMoodBonus} mood, and village rumor.";
+        _overlay?.ShowToast(msg, OverlayToastSeverity.Info, 8f);
+        return new ToolExecutionResult(toolCall.Name, true, msg);
     }
 
     private ToolExecutionResult ExecuteCreateFavorQuest(NpcProfile npc, ToolCallRequest toolCall)
@@ -680,12 +882,13 @@ public sealed class VanillaActionExecutor
             return new ToolExecutionResult(toolCall.Name, false, S("ActionFailed"));
         }
 
-        if (_gameplayHub.Inventory.GetPlayerItemCount(active.ItemRowName) < active.RequiredCount)
+        string? matchedRow = FindInventoryItemKeyWithSynonyms(active.ItemRowName, active.RequiredCount);
+        if (matchedRow is null)
         {
             return new ToolExecutionResult(toolCall.Name, false, S("ToolFavorMissingItems", active.ItemDisplayName, active.RequiredCount));
         }
 
-        if (!_gameplayHub.Inventory.TryTakeItemFromPlayer(active.ItemRowName, active.RequiredCount))
+        if (!_gameplayHub.Inventory.TryTakeItemFromPlayer(matchedRow, active.RequiredCount))
         {
             return new ToolExecutionResult(toolCall.Name, false, S("ToolFavorMissingItems", active.ItemDisplayName, active.RequiredCount));
         }
@@ -708,6 +911,39 @@ public sealed class VanillaActionExecutor
         return new ToolExecutionResult(toolCall.Name, true, S("ToolFavorCompleted", completed.RewardCoins, completed.RewardReputation));
     }
 
+    private string? FindInventoryItemKeyWithSynonyms(string primaryKey, int requiredCount)
+    {
+        if (_gameplayHub?.Inventory is null || string.IsNullOrWhiteSpace(primaryKey))
+        {
+            return null;
+        }
+
+        if (_gameplayHub.Inventory.GetPlayerItemCount(primaryKey) >= requiredCount)
+        {
+            return primaryKey;
+        }
+
+        string lower = primaryKey.Trim().ToLowerInvariant();
+        string[] synonyms = lower switch
+        {
+            "firewood" or "дрова" or "дрово" => ["Firewood", "Дрова", "Wood_Firewood"],
+            "log" or "бревно" or "бревна" or "брёвна" => ["Log", "Бревно", "Logs"],
+            "stick" or "палка" or "палки" => ["Stick", "Палка"],
+            "stone" or "камень" or "камни" => ["Stone", "Камень"],
+            _ => Array.Empty<string>()
+        };
+
+        foreach (string candidate in synonyms)
+        {
+            if (_gameplayHub.Inventory.GetPlayerItemCount(candidate) >= requiredCount)
+            {
+                return candidate;
+            }
+        }
+
+        return null;
+    }
+
     private ToolExecutionResult ExecuteAssignWorkplace(NpcProfile npc, ToolCallRequest toolCall)
     {
         if (!_configSnapshotProvider().EnableDynamicQuestsAndLoans)
@@ -723,8 +959,8 @@ public sealed class VanillaActionExecutor
         string query = toolCall.Arguments.TryGetValue("building", out string? b) ? b.Trim() : string.Empty;
         VillageOverviewSnapshot overview = _gameplayHub.Village.GetPlayerVillageOverview();
         VillageBuildingInfo? target = overview.Buildings.FirstOrDefault(
-            x => x.Name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-                 x.BuildingType.Contains(query, StringComparison.OrdinalIgnoreCase));
+            x => BuildingNameResolver.MatchesQuery(x.Name, query) ||
+                 BuildingNameResolver.MatchesQuery(x.BuildingType, query));
 
         if (target is null)
         {
@@ -753,8 +989,8 @@ public sealed class VanillaActionExecutor
 
         VillageOverviewSnapshot overview = _gameplayHub.Village.GetPlayerVillageOverview();
         VillageBuildingInfo? target = overview.Buildings.FirstOrDefault(
-            x => x.Name.Contains(bQuery, StringComparison.OrdinalIgnoreCase) ||
-                 x.BuildingType.Contains(bQuery, StringComparison.OrdinalIgnoreCase));
+            x => BuildingNameResolver.MatchesQuery(x.Name, bQuery) ||
+                 BuildingNameResolver.MatchesQuery(x.BuildingType, bQuery));
         if (target is null)
         {
             return new ToolExecutionResult(toolCall.Name, false, S("ToolGuideNotFound", bQuery));
@@ -1013,6 +1249,15 @@ public sealed class VanillaActionExecutor
             $"(delta={delta:+#;-#;0}, wroteUe={wrote}, reason='{reason}').");
 
         string sign = delta >= 0 ? "+" : string.Empty;
+        if (success)
+        {
+            bool ru = CerebrumStrings.IsRussian(_languageProvider());
+            string label = isAffection
+                ? (ru ? "Симпатия" : "Affection")
+                : (ru ? "Настроение" : "Mood");
+            _overlay?.ShowToast($"{label}: {sign}{delta}", delta >= 0 ? OverlayToastSeverity.Info : OverlayToastSeverity.Warning, 5f);
+        }
+
         return new ToolExecutionResult(toolCall.Name, success, $"{propertyName}: {sign}{delta} ({newValue})");
     }
 

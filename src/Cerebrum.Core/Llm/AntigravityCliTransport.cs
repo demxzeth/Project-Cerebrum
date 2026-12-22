@@ -313,9 +313,8 @@ public sealed partial class AntigravityCliTransport : ILlmClient
 
         var stderrTask = process.StandardError.ReadToEndAsync(cancellationToken);
 
-        await process.StandardInput.WriteAsync(prompt.AsMemory(), cancellationToken).ConfigureAwait(false);
-        await process.StandardInput.FlushAsync(cancellationToken).ConfigureAwait(false);
-        process.StandardInput.Close();
+        // Write stdin and read stdout in parallel to avoid pipe deadlocks on large prompts.
+        var stdinTask = WriteStdinSafeAsync(process, prompt, cancellationToken);
 
         var stdoutBuilder = new StringBuilder();
         var firstLine = true;
@@ -335,6 +334,7 @@ public sealed partial class AntigravityCliTransport : ILlmClient
             onOutputChunk?.Invoke(chunk);
         }
 
+        await stdinTask.ConfigureAwait(false);
         await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
         var stderr = await stderrTask.ConfigureAwait(false);
         var stdout = stdoutBuilder.ToString();
@@ -347,7 +347,41 @@ public sealed partial class AntigravityCliTransport : ILlmClient
             throw new InvalidOperationException(errText);
         }
 
+        if (process.ExitCode != 0 && !string.IsNullOrWhiteSpace(stderr))
+        {
+            var errText = $"Antigravity CLI exited with code {process.ExitCode}: {stderr.Trim()}";
+            throw new InvalidOperationException(errText);
+        }
+
         return stdout;
+    }
+
+    private static async Task WriteStdinSafeAsync(Process process, string prompt, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await process.StandardInput.WriteAsync(prompt.AsMemory(), cancellationToken).ConfigureAwait(false);
+            await process.StandardInput.FlushAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (IOException)
+        {
+            // CLI may close stdin early on immediate error (e.g. invalid model selection or auth error).
+        }
+        catch (ObjectDisposedException)
+        {
+            // Process input stream already closed.
+        }
+        finally
+        {
+            try
+            {
+                process.StandardInput.Close();
+            }
+            catch
+            {
+                // Best-effort close.
+            }
+        }
     }
 
     private static void TryKillProcessTree(Process process)

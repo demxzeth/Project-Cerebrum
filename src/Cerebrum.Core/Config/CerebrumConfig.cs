@@ -25,17 +25,25 @@ public sealed record LlmProviderPresetInfo(
 public sealed class CerebrumConfig
 {
     public const string DefaultApiBaseUrl = "http://localhost:11434/v1";
-    public const string DefaultModel = "llama3.1:8b";
+    public const string DefaultModel = "qwen3:8b";
     public const string DefaultOpenRouterApiBaseUrl = "https://openrouter.ai/api/v1";
     public const string DefaultOpenRouterModel = "z-ai/glm-5.3:free";
     public const string AntigravityApiBaseUrl = "local://agy";
-    public const string DefaultAntigravityModel = "gemini-3.8-flash-high";
+    public const string DefaultAntigravityModel = "gemini-4-hydrogen-low";
     public const int DefaultFreeTextToggleHotkeyVk = 0x09; // Tab
     public const string DefaultTtsEndpointUrl = "http://localhost:5002/v1/audio/speech";
     public const string DefaultTtsModel = "piper";
     public const string DefaultSttEndpointUrl = "http://localhost:8080/v1/audio/transcriptions";
     public const string DefaultSttModel = "whisper-1";
     public const int DefaultSttPushToTalkVk = 0x56; // V
+    public const int DefaultGroupDialogueJoinKeyVk = 0x45; // 'E' (combined with Alt when GroupDialogueJoinRequiresAlt is true)
+    public const int AlternateGroupDialogueJoinKeyVk = 0x6B; // VK_ADD (Numpad +)
+    public const int LegacyGroupDialoguePlusKeyVk = 0xBB; // VK_OEM_PLUS (migrated to Alt+E in v3)
+    public const int CurrentConfigVersion = 3;
+    public const string VoiceEngineOff = "Off";
+    public const string VoiceEngineGeminiLive = "GeminiLive";
+    public const string VoiceEngineHttpTts = "HttpTts";
+    public const string VoiceEngineWhisperStt = "WhisperStt";
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -51,7 +59,7 @@ public sealed class CerebrumConfig
                 LlmProviderPreset.Ollama,
                 "Ollama (Local)",
                 "http://localhost:11434/v1",
-                "llama3.1:8b",
+                "qwen3:8b",
                 RequiresApiKey: false),
             [LlmProviderPreset.LmStudio] = new(
                 LlmProviderPreset.LmStudio,
@@ -63,13 +71,13 @@ public sealed class CerebrumConfig
                 LlmProviderPreset.OpenAi,
                 "OpenAI",
                 "https://api.openai.com/v1",
-                "gpt-4o-mini",
+                "gpt-6.1-sol",
                 RequiresApiKey: true),
             [LlmProviderPreset.DeepSeek] = new(
                 LlmProviderPreset.DeepSeek,
                 "DeepSeek",
                 "https://api.deepseek.com/v1",
-                "deepseek-chat",
+                "deepseek-flash",
                 RequiresApiKey: true),
             [LlmProviderPreset.OpenRouter] = new(
                 LlmProviderPreset.OpenRouter,
@@ -81,13 +89,13 @@ public sealed class CerebrumConfig
                 LlmProviderPreset.Groq,
                 "Groq",
                 "https://api.groq.com/openai/v1",
-                "llama-3.1-8b-instant",
+                "openai/gpt-oss-120b",
                 RequiresApiKey: true),
             [LlmProviderPreset.Gemini] = new(
                 LlmProviderPreset.Gemini,
                 "Google Gemini (OpenAI-compatible)",
                 "https://generativelanguage.googleapis.com/v1beta/openai",
-                "gemini-2.0-flash",
+                "gemini-4-hydrogen",
                 RequiresApiKey: true),
             [LlmProviderPreset.Antigravity] = new(
                 LlmProviderPreset.Antigravity,
@@ -96,6 +104,8 @@ public sealed class CerebrumConfig
                 DefaultAntigravityModel,
                 RequiresApiKey: false)
         };
+
+    public int ConfigVersion { get; set; } = CurrentConfigVersion;
 
     public bool EnableAiDialogue { get; set; } = true;
 
@@ -163,9 +173,15 @@ public sealed class CerebrumConfig
 
     public string FallbackModel { get; set; } = DefaultModel;
 
+    /// <summary>
+    /// Optional ordered list of fallback models on the same primary provider, tried automatically
+    /// when the primary model hits HTTP 429, 5xx, or timeout (e.g. OpenRouter free-tier limits).
+    /// </summary>
+    public List<string> FallbackModels { get; set; } = new();
+
     public string FallbackApiKey { get; set; } = string.Empty;
 
-    public bool EnableTts { get; set; } = true;
+    public bool EnableTts { get; set; } = false;
 
     public string TtsEndpointUrl { get; set; } = DefaultTtsEndpointUrl;
 
@@ -181,7 +197,7 @@ public sealed class CerebrumConfig
 
     public int TtsTimeoutSeconds { get; set; } = 15;
 
-    public bool EnableStt { get; set; } = true;
+    public bool EnableStt { get; set; } = false;
 
     public string SttEndpointUrl { get; set; } = DefaultSttEndpointUrl;
 
@@ -197,9 +213,104 @@ public sealed class CerebrumConfig
 
     public string SttApiKey { get; set; } = string.Empty;
 
+    // ---- Gemini Live API (direct bidirectional voice-to-voice over WebSocket) ----
+
+    public bool EnableGeminiLive { get; set; } = false;
+
+    public string GeminiLiveApiKey { get; set; } = string.Empty;
+
+    public string GeminiLiveModel { get; set; } = "gemini-4-live";
+
+    public string GeminiLiveVoiceMale { get; set; } = "Charon";
+
+    public string GeminiLiveVoiceFemale { get; set; } = "Kore";
+
+    public int GeminiLiveTimeoutSeconds { get; set; } = 45;
+
+    /// <summary>
+    /// Preferred vocal delivery style hint for voice synthesis / Gemini Live (natural, calm, lively, stern, warm).
+    /// </summary>
+    public string VoiceOutputEngine { get; set; } = VoiceEngineOff;
+
+    public string VoiceInputEngine { get; set; } = VoiceEngineOff;
+
+    public bool IsAnyVoiceInputEnabled =>
+        !string.Equals(NormalizeVoiceInputEngine(VoiceInputEngine), VoiceEngineOff, StringComparison.OrdinalIgnoreCase);
+
+    public bool IsGeminiLiveVoiceOutputEnabled =>
+        string.Equals(NormalizeVoiceOutputEngine(VoiceOutputEngine), VoiceEngineGeminiLive, StringComparison.OrdinalIgnoreCase);
+
+    public bool IsHttpTtsOutputEnabled =>
+        string.Equals(NormalizeVoiceOutputEngine(VoiceOutputEngine), VoiceEngineHttpTts, StringComparison.OrdinalIgnoreCase);
+
+    public bool IsDirectGeminiLiveInputEnabled =>
+        string.Equals(NormalizeVoiceInputEngine(VoiceInputEngine), VoiceEngineGeminiLive, StringComparison.OrdinalIgnoreCase);
+
+    public bool IsWhisperSttInputEnabled =>
+        string.Equals(NormalizeVoiceInputEngine(VoiceInputEngine), VoiceEngineWhisperStt, StringComparison.OrdinalIgnoreCase);
+
+    public string VoiceStyle { get; set; } = "natural";
+
+    /// <summary>
+    /// Speaking rate multiplier for voice synthesis / Gemini Live (0.6 = slow, 1.0 = normal, 1.5 = fast).
+    /// </summary>
+    public float VoiceSpeakingRate { get; set; } = 1.0f;
+
     public string LogLevel { get; set; } = "Info";
 
     public long MaxLogSizeBytes { get; set; } = 5L * 1024 * 1024;
+
+    // ---- Co-op (Longhouse coop transport) ----
+
+    /// <summary>Master switch for co-op memory synchronization and host-LLM proxying.</summary>
+    public bool CoopEnabled { get; set; } = false;
+
+    /// <summary>Co-op role: "Auto" (listen + connect out when configured), "Host" (listen only, authoritative), "Guest" (connect only).</summary>
+    public string CoopRole { get; set; } = "Auto";
+
+    /// <summary>Host address a guest connects to (LAN/VPN IP or 127.0.0.1 for same-PC tests).</summary>
+    public string CoopHostAddress { get; set; } = "127.0.0.1";
+
+    /// <summary>TCP port for co-op synchronization (host listener).</summary>
+    public int CoopHostPort { get; set; } = 47777;
+
+    /// <summary>LLM source for guest dialogues: "Host" (host generates) or "Own" (local endpoint).</summary>
+    public string CoopLlmSource { get; set; } = "Host";
+
+    /// <summary>Optional display-name override for this player in co-op memory (empty = in-game name).</summary>
+    public string CoopPlayerNameOverride { get; set; } = string.Empty;
+
+    // ---- Autonomous Group NPC Dialogues ----
+
+    /// <summary>Enable autonomous group conversations between nearby NPCs.</summary>
+    public bool EnableAutonomousNpcDialogues { get; set; } = false;
+
+    /// <summary>Cooldown interval in seconds between autonomous NPC group dialogues.</summary>
+    public int AutonomousDialogueIntervalSeconds { get; set; } = 90;
+
+    /// <summary>Maximum number of NPC participants in a group dialogue (2..5).</summary>
+    public int AutonomousDialogueMaxParticipants { get; set; } = 5;
+
+    /// <summary>Radius in meters within which NPCs gather / dialogue is audible.</summary>
+    public float AutonomousDialogueRadiusMeters { get; set; } = 12f;
+
+    /// <summary>Virtual-key code to join an active nearby autonomous group dialogue (default 'E' = 0x45, with Alt modifier).</summary>
+    public int GroupDialogueJoinKeyVk { get; set; } = DefaultGroupDialogueJoinKeyVk;
+
+    /// <summary>Whether Alt (VK_MENU) must be held together with <see cref="GroupDialogueJoinKeyVk"/> to join a group dialogue.</summary>
+    public bool GroupDialogueJoinRequiresAlt { get; set; } = true;
+
+    /// <summary>Provider for autonomous group dialogues: "Default" (primary LLM) or "GeminiLive" (direct Gemini Live voice).</summary>
+    public string GroupDialogueProvider { get; set; } = "Default";
+
+    /// <summary>Whether to synthesize voice in autonomous group dialogues (TTS with Gemini Live fallback).</summary>
+    public bool GroupDialogueUseVoice { get; set; } = false;
+
+    /// <summary>Enable developer diagnostic dialogue mode ([PC - DEV] button / DEV prefix).</summary>
+    public bool EnableDevMode { get; set; } = false;
+
+    /// <summary>Route mod notifications, errors, item transfers, and group dialogue lines to the vanilla in-game chat (Y), with toast fallback outside live gameplay.</summary>
+    public bool RouteNotificationsToGameChat { get; set; } = true;
 
     public List<string> FallbackReplies { get; set; } = CreateDefaultFallbackReplies("ru");
 
@@ -286,6 +397,28 @@ public sealed class CerebrumConfig
         (!string.IsNullOrWhiteSpace(ApiBaseUrl) &&
          ApiBaseUrl.Trim().StartsWith(AntigravityApiBaseUrl, StringComparison.OrdinalIgnoreCase));
 
+    public string ResolveGeminiLiveApiKey()
+    {
+        if (!string.IsNullOrWhiteSpace(GeminiLiveApiKey))
+        {
+            return GeminiLiveApiKey.Trim();
+        }
+
+        if (ProviderApiKeys != null &&
+            ProviderApiKeys.TryGetValue(LlmProviderPreset.Gemini.ToString(), out string? saved) &&
+            !string.IsNullOrWhiteSpace(saved))
+        {
+            return saved.Trim();
+        }
+
+        if (Provider == LlmProviderPreset.Gemini && !string.IsNullOrWhiteSpace(ApiKey))
+        {
+            return ApiKey.Trim();
+        }
+
+        return string.Empty;
+    }
+
     public string ResolveChatCompletionsUrl() =>
         IsAntigravityProvider()
             ? AntigravityApiBaseUrl
@@ -325,72 +458,30 @@ public sealed class CerebrumConfig
         return $"{trimmed}/chat/completions";
     }
 
+    public CerebrumConfig CloneConfig()
+    {
+        var json = JsonSerializer.Serialize(this, JsonOptions);
+        var cloned = JsonSerializer.Deserialize<CerebrumConfig>(json, JsonOptions) ?? new CerebrumConfig();
+        cloned.ProviderApiKeys = new Dictionary<string, string>(
+            ProviderApiKeys ?? new Dictionary<string, string>(),
+            StringComparer.OrdinalIgnoreCase);
+        cloned.ValidateAndNormalize();
+        return cloned;
+    }
+
     public CerebrumConfig CreateFallbackConfig()
     {
         var fallbackPresetInfo = GetPreset(FallbackProvider);
-        var fallback = new CerebrumConfig
-        {
-            EnableAiDialogue = EnableAiDialogue,
-            Provider = FallbackProvider,
-            ApiBaseUrl = string.IsNullOrWhiteSpace(FallbackApiBaseUrl)
-                ? fallbackPresetInfo.ApiBaseUrl
-                : FallbackApiBaseUrl.Trim(),
-            ApiKey = (FallbackApiKey ?? string.Empty).Trim(),
-            ProviderApiKeys = new Dictionary<string, string>(
-                ProviderApiKeys ?? new Dictionary<string, string>(),
-                StringComparer.OrdinalIgnoreCase),
-            AntigravityCliPath = (AntigravityCliPath ?? string.Empty).Trim(),
-            AntigravitySkipPermissions = AntigravitySkipPermissions,
-            Model = string.IsNullOrWhiteSpace(FallbackModel)
-                ? fallbackPresetInfo.DefaultModel
-                : FallbackModel.Trim(),
-            Temperature = Temperature,
-            MaxTokens = MaxTokens,
-            TimeoutSeconds = TimeoutSeconds,
-            EnableStreaming = EnableStreaming,
-            SendStreamOptions = SendStreamOptions,
-            StreamConnectTimeoutSeconds = StreamConnectTimeoutSeconds,
-            StreamTotalTimeoutSeconds = StreamTotalTimeoutSeconds,
-            EnablePromptCaching = EnablePromptCaching,
-            EnableToolCalling = EnableToolCalling,
-            EnableInventoryAndCoinActions = EnableInventoryAndCoinActions,
-            EnableCompanionAndMovementActions = EnableCompanionAndMovementActions,
-            EnableDynamicQuestsAndLoans = EnableDynamicQuestsAndLoans,
-            EnableSocialAndProactiveEvents = EnableSocialAndProactiveEvents,
-            EnableAmbientChatter = EnableAmbientChatter,
-            MaxPromptContextChars = MaxPromptContextChars,
-            Language = Language,
-            SlidingWindowTurns = SlidingWindowTurns,
-            SummaryTriggerTurns = SummaryTriggerTurns,
-            FreeTextToggleHotkeyVk = FreeTextToggleHotkeyVk,
-            MaxRetries = MaxRetries,
-            RetryBaseDelayMs = RetryBaseDelayMs,
-            EnableFallbackProvider = false,
-            FallbackProvider = FallbackProvider,
-            FallbackApiBaseUrl = FallbackApiBaseUrl,
-            FallbackModel = FallbackModel,
-            FallbackApiKey = (FallbackApiKey ?? string.Empty).Trim(),
-            EnableTts = EnableTts,
-            TtsEndpointUrl = TtsEndpointUrl,
-            TtsModel = TtsModel,
-            TtsVoiceMale = TtsVoiceMale,
-            TtsVoiceFemale = TtsVoiceFemale,
-            TtsVoiceChild = TtsVoiceChild,
-            TtsVoiceElder = TtsVoiceElder,
-            TtsTimeoutSeconds = TtsTimeoutSeconds,
-            EnableStt = EnableStt,
-            SttEndpointUrl = SttEndpointUrl,
-            SttModel = SttModel,
-            SttPushToTalkVk = SttPushToTalkVk,
-            SttMicrophoneDeviceIndex = SttMicrophoneDeviceIndex,
-            SttTimeoutSeconds = SttTimeoutSeconds,
-            TtsApiKey = TtsApiKey,
-            SttApiKey = SttApiKey,
-            LogLevel = LogLevel,
-            MaxLogSizeBytes = MaxLogSizeBytes,
-            FallbackReplies = FallbackReplies is not null ? [.. FallbackReplies] : CreateDefaultFallbackReplies(Language)
-        };
-
+        var fallback = CloneConfig();
+        fallback.Provider = FallbackProvider;
+        fallback.ApiBaseUrl = string.IsNullOrWhiteSpace(FallbackApiBaseUrl)
+            ? fallbackPresetInfo.ApiBaseUrl
+            : FallbackApiBaseUrl.Trim();
+        fallback.ApiKey = (FallbackApiKey ?? string.Empty).Trim();
+        fallback.Model = string.IsNullOrWhiteSpace(FallbackModel)
+            ? fallbackPresetInfo.DefaultModel
+            : FallbackModel.Trim();
+        fallback.EnableFallbackProvider = false;
         fallback.ValidateAndNormalize();
         return fallback;
     }
@@ -484,6 +575,11 @@ public sealed class CerebrumConfig
             ? fallbackPresetInfo.DefaultModel
             : FallbackModel.Trim();
         FallbackApiKey = (FallbackApiKey ?? string.Empty).Trim();
+        FallbackModels = (FallbackModels ?? new List<string>())
+            .Where(m => !string.IsNullOrWhiteSpace(m))
+            .Select(m => m.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
         TtsEndpointUrl = string.IsNullOrWhiteSpace(TtsEndpointUrl)
             ? DefaultTtsEndpointUrl
@@ -507,13 +603,62 @@ public sealed class CerebrumConfig
         SttTimeoutSeconds = Math.Clamp(SttTimeoutSeconds, 3, 120);
         TtsApiKey = (TtsApiKey ?? string.Empty).Trim();
         SttApiKey = (SttApiKey ?? string.Empty).Trim();
+        GeminiLiveApiKey = (GeminiLiveApiKey ?? string.Empty).Trim();
+        GeminiLiveModel = string.IsNullOrWhiteSpace(GeminiLiveModel) ? "gemini-4-live" : GeminiLiveModel.Trim();
+        GeminiLiveVoiceMale = string.IsNullOrWhiteSpace(GeminiLiveVoiceMale) ? "Charon" : GeminiLiveVoiceMale.Trim();
+        GeminiLiveVoiceFemale = string.IsNullOrWhiteSpace(GeminiLiveVoiceFemale) ? "Kore" : GeminiLiveVoiceFemale.Trim();
+        GeminiLiveTimeoutSeconds = Math.Clamp(GeminiLiveTimeoutSeconds, 10, 120);
+        VoiceOutputEngine = NormalizeVoiceOutputEngine(VoiceOutputEngine);
+        VoiceInputEngine = NormalizeVoiceInputEngine(VoiceInputEngine);
+        VoiceStyle = NormalizeCoopChoice(VoiceStyle, "natural", new[] { "natural", "calm", "lively", "stern", "warm", "whisper" });
+        VoiceSpeakingRate = Math.Clamp(float.IsFinite(VoiceSpeakingRate) ? VoiceSpeakingRate : 1.0f, 0.6f, 1.5f);
         LogLevel = string.IsNullOrWhiteSpace(LogLevel) ? "Info" : LogLevel.Trim();
         MaxLogSizeBytes = Math.Max(65536L, MaxLogSizeBytes);
+
+        CoopRole = NormalizeCoopChoice(CoopRole, "Auto", new[] { "Auto", "Host", "Guest" });
+        CoopLlmSource = NormalizeCoopChoice(CoopLlmSource, "Host", new[] { "Host", "Own" });
+        CoopHostAddress = string.IsNullOrWhiteSpace(CoopHostAddress) ? "127.0.0.1" : CoopHostAddress.Trim();
+        CoopHostPort = Math.Clamp(CoopHostPort, 1, 65535);
+        CoopPlayerNameOverride = (CoopPlayerNameOverride ?? string.Empty).Trim();
+
+        AutonomousDialogueIntervalSeconds = Math.Clamp(AutonomousDialogueIntervalSeconds, 15, 600);
+        AutonomousDialogueMaxParticipants = Math.Clamp(AutonomousDialogueMaxParticipants, 2, 5);
+        AutonomousDialogueRadiusMeters = Math.Clamp(
+            float.IsFinite(AutonomousDialogueRadiusMeters) ? AutonomousDialogueRadiusMeters : 12f,
+            3f,
+            50f);
+        GroupDialogueJoinKeyVk = GroupDialogueJoinKeyVk <= 0 ? DefaultGroupDialogueJoinKeyVk : GroupDialogueJoinKeyVk;
+        GroupDialogueProvider = NormalizeCoopChoice(GroupDialogueProvider, "Default", new[] { "Default", "GeminiLive" });
 
         if (FallbackReplies is null || FallbackReplies.Count == 0)
         {
             FallbackReplies = CreateDefaultFallbackReplies(Language);
         }
+    }
+
+    public static string NormalizeVoiceOutputEngine(string? value) =>
+        NormalizeCoopChoice(value, VoiceEngineOff, new[] { VoiceEngineOff, VoiceEngineGeminiLive, VoiceEngineHttpTts });
+
+    public static string NormalizeVoiceInputEngine(string? value) =>
+        NormalizeCoopChoice(value, VoiceEngineOff, new[] { VoiceEngineOff, VoiceEngineGeminiLive, VoiceEngineWhisperStt });
+
+    private static string NormalizeCoopChoice(string? value, string fallback, IReadOnlyList<string> allowed)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return fallback;
+        }
+
+        string trimmed = value.Trim();
+        foreach (string candidate in allowed)
+        {
+            if (string.Equals(candidate, trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                return candidate;
+            }
+        }
+
+        return fallback;
     }
 
     public static List<string> CreateDefaultFallbackReplies(string? language)
@@ -541,70 +686,7 @@ public sealed class CerebrumConfig
         ];
     }
 
-    public CerebrumConfig CreateSnapshot()
-    {
-        var snapshot = new CerebrumConfig
-        {
-            EnableAiDialogue = EnableAiDialogue,
-            Provider = Provider,
-            ApiBaseUrl = ApiBaseUrl,
-            ApiKey = ApiKey,
-            ProviderApiKeys = new Dictionary<string, string>(
-                ProviderApiKeys ?? new Dictionary<string, string>(),
-                StringComparer.OrdinalIgnoreCase),
-            AntigravityCliPath = AntigravityCliPath,
-            AntigravitySkipPermissions = AntigravitySkipPermissions,
-            Model = Model,
-            Temperature = Temperature,
-            MaxTokens = MaxTokens,
-            TimeoutSeconds = TimeoutSeconds,
-            EnableStreaming = EnableStreaming,
-            SendStreamOptions = SendStreamOptions,
-            StreamConnectTimeoutSeconds = StreamConnectTimeoutSeconds,
-            StreamTotalTimeoutSeconds = StreamTotalTimeoutSeconds,
-            EnablePromptCaching = EnablePromptCaching,
-            EnableToolCalling = EnableToolCalling,
-            EnableInventoryAndCoinActions = EnableInventoryAndCoinActions,
-            EnableCompanionAndMovementActions = EnableCompanionAndMovementActions,
-            EnableDynamicQuestsAndLoans = EnableDynamicQuestsAndLoans,
-            EnableSocialAndProactiveEvents = EnableSocialAndProactiveEvents,
-            EnableAmbientChatter = EnableAmbientChatter,
-            MaxPromptContextChars = MaxPromptContextChars,
-            Language = Language,
-            SlidingWindowTurns = SlidingWindowTurns,
-            SummaryTriggerTurns = SummaryTriggerTurns,
-            FreeTextToggleHotkeyVk = FreeTextToggleHotkeyVk,
-            MaxRetries = MaxRetries,
-            RetryBaseDelayMs = RetryBaseDelayMs,
-            EnableFallbackProvider = EnableFallbackProvider,
-            FallbackProvider = FallbackProvider,
-            FallbackApiBaseUrl = FallbackApiBaseUrl,
-            FallbackModel = FallbackModel,
-            FallbackApiKey = FallbackApiKey,
-            EnableTts = EnableTts,
-            TtsEndpointUrl = TtsEndpointUrl,
-            TtsModel = TtsModel,
-            TtsVoiceMale = TtsVoiceMale,
-            TtsVoiceFemale = TtsVoiceFemale,
-            TtsVoiceChild = TtsVoiceChild,
-            TtsVoiceElder = TtsVoiceElder,
-            TtsTimeoutSeconds = TtsTimeoutSeconds,
-            EnableStt = EnableStt,
-            SttEndpointUrl = SttEndpointUrl,
-            SttModel = SttModel,
-            SttPushToTalkVk = SttPushToTalkVk,
-            SttMicrophoneDeviceIndex = SttMicrophoneDeviceIndex,
-            SttTimeoutSeconds = SttTimeoutSeconds,
-            TtsApiKey = TtsApiKey,
-            SttApiKey = SttApiKey,
-            LogLevel = LogLevel,
-            MaxLogSizeBytes = MaxLogSizeBytes,
-            FallbackReplies = FallbackReplies is not null ? [.. FallbackReplies] : CreateDefaultFallbackReplies(Language)
-        };
-
-        snapshot.ValidateAndNormalize();
-        return snapshot;
-    }
+    public CerebrumConfig CreateSnapshot() => CloneConfig();
 
     public static CerebrumConfig CreateDefault()
     {
@@ -623,7 +705,103 @@ public sealed class CerebrumConfig
             {
                 var json = File.ReadAllText(filePath);
                 var loaded = JsonSerializer.Deserialize<CerebrumConfig>(json, JsonOptions) ?? new CerebrumConfig();
+
+                int fileVersion = 0;
+                bool hasVoiceOutputEngine = false;
+                bool hasVoiceInputEngine = false;
+                using (var doc = JsonDocument.Parse(json))
+                {
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                    {
+                        foreach (var prop in doc.RootElement.EnumerateObject())
+                        {
+                            if (string.Equals(prop.Name, nameof(ConfigVersion), StringComparison.OrdinalIgnoreCase) &&
+                                prop.Value.ValueKind == JsonValueKind.Number &&
+                                prop.Value.TryGetInt32(out var parsedVersion))
+                            {
+                                fileVersion = parsedVersion;
+                            }
+                            else if (string.Equals(prop.Name, nameof(VoiceOutputEngine), StringComparison.OrdinalIgnoreCase) &&
+                                     prop.Value.ValueKind == JsonValueKind.String)
+                            {
+                                hasVoiceOutputEngine = true;
+                            }
+                            else if (string.Equals(prop.Name, nameof(VoiceInputEngine), StringComparison.OrdinalIgnoreCase) &&
+                                     prop.Value.ValueKind == JsonValueKind.String)
+                            {
+                                hasVoiceInputEngine = true;
+                            }
+                        }
+                    }
+                }
+
+                bool needsVersionMigration = fileVersion < CurrentConfigVersion;
+
+                if (fileVersion < 2)
+                {
+                    loaded.CoopEnabled = false;
+                    loaded.EnableTts = false;
+                    loaded.EnableStt = false;
+                }
+
+                if (fileVersion < 3)
+                {
+                    if (loaded.GroupDialogueJoinKeyVk == LegacyGroupDialoguePlusKeyVk)
+                    {
+                        loaded.GroupDialogueJoinKeyVk = DefaultGroupDialogueJoinKeyVk;
+                        loaded.GroupDialogueJoinRequiresAlt = true;
+                    }
+
+                    if (!hasVoiceOutputEngine && !hasVoiceInputEngine)
+                    {
+                        if (loaded.EnableGeminiLive)
+                        {
+                            loaded.VoiceInputEngine = VoiceEngineGeminiLive;
+                            loaded.VoiceOutputEngine = loaded.EnableTts ? VoiceEngineHttpTts : VoiceEngineGeminiLive;
+                        }
+                        else
+                        {
+                            loaded.VoiceOutputEngine = loaded.EnableTts ? VoiceEngineHttpTts : VoiceEngineOff;
+                            loaded.VoiceInputEngine = loaded.EnableStt ? VoiceEngineWhisperStt : VoiceEngineOff;
+                        }
+                    }
+                    else
+                    {
+                        if (!hasVoiceOutputEngine)
+                        {
+                            loaded.VoiceOutputEngine = loaded.EnableTts
+                                ? VoiceEngineHttpTts
+                                : (loaded.EnableGeminiLive ? VoiceEngineGeminiLive : VoiceEngineOff);
+                        }
+
+                        if (!hasVoiceInputEngine)
+                        {
+                            loaded.VoiceInputEngine = loaded.EnableGeminiLive
+                                ? VoiceEngineGeminiLive
+                                : (loaded.EnableStt ? VoiceEngineWhisperStt : VoiceEngineOff);
+                        }
+                    }
+                }
+
+                if (needsVersionMigration)
+                {
+                    loaded.ConfigVersion = CurrentConfigVersion;
+                }
+
                 loaded.ValidateAndNormalize();
+
+                if (needsVersionMigration)
+                {
+                    try
+                    {
+                        loaded.Save(filePath);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DirectoryNotFoundException)
+                    {
+                        // Best-effort persist of one-time config migration.
+                    }
+                }
+
                 return loaded;
             }
             catch (JsonException)
@@ -676,7 +854,7 @@ public sealed class CerebrumConfig
             File.WriteAllText(tempPath, json);
             File.Move(tempPath, filePath, overwrite: true);
         }
-        catch
+        finally
         {
             if (File.Exists(tempPath))
             {
@@ -689,8 +867,6 @@ public sealed class CerebrumConfig
                     // Ignore temp cleanup failures.
                 }
             }
-
-            throw;
         }
     }
 }

@@ -100,7 +100,7 @@ public sealed class DialoguePromptBuilderTests
         Assert.Contains("Name: Alwin", dynamicSystem);
         Assert.Contains("Role: Farmer", dynamicSystem);
         Assert.Contains("Settlement: Gostovia", dynamicSystem);
-        Assert.Contains("Affection: 35 | Mood: 70", dynamicSystem);
+        Assert.Contains("Affection: 35 | PlayerRelation: 0 | Mood: 70", dynamicSystem);
         Assert.Contains("Personality: <data>Curious and hardworking</data>", dynamicSystem);
         Assert.Contains("Season: Autumn | Year: 2 | Day: 3", dynamicSystem);
         Assert.Contains("Player Name: Unknown stranger", dynamicSystem);
@@ -766,5 +766,94 @@ public sealed class DialoguePromptBuilderTests
         var heraldDynamic = heraldPayload.Messages[1].Content;
 
         Assert.Contains("[Royal Herald Demeanor]", heraldDynamic);
+    }
+
+    [Fact]
+    public void Build_PlayerVillagerWithoutKnownName_NeverCallsPlayerStranger()
+    {
+        var npc = CreateNpc("Radogost") with
+        {
+            IsPlayerVillager = true,
+            KnowsPlayerName = false,
+            KnownPlayerName = null
+        };
+
+        var ruBuilder = new DialoguePromptBuilder(new CerebrumConfig { EnablePromptCaching = true, Language = "ru" });
+        var ruPayload = ruBuilder.Build(npc, CreateWorld(), null, null, null, "Привет!");
+        var ruDynamic = ruPayload.Messages[1].Content;
+        Assert.Contains("Староста и глава вашей деревни", ruDynamic);
+        Assert.DoesNotContain("Player Name: Unknown stranger", ruDynamic);
+
+        var enBuilder = new DialoguePromptBuilder(new CerebrumConfig { EnablePromptCaching = true, Language = "en" });
+        var enPayload = enBuilder.Build(npc, CreateWorld(), null, null, null, "Hello!");
+        var enDynamic = enPayload.Messages[1].Content;
+        Assert.Contains("Elder/leader of your village", enDynamic);
+        Assert.DoesNotContain("Player Name: Unknown stranger", enDynamic);
+    }
+
+    [Fact]
+    public void Build_VillageConditions_IncludesFoodWaterWoodWorkersBuildingsStageAndMissingSummary()
+    {
+        var builder = new DialoguePromptBuilder(new CerebrumConfig { EnablePromptCaching = true, Language = "en" });
+        var npc = CreateNpc("Dobromir") with { IsPlayerVillager = true };
+        var gameplay = new ActiveGameplayContext(
+            Village: new VillageConditionContext(
+                VillageName: "Oakhaven",
+                PopulationCount: 120,
+                BuildingCount: 157,
+                DynastyReputation: 25000,
+                IsPlayerVillager: true,
+                Alerts: new List<string> { "Low food" },
+                FoodStock: 42.5f,
+                FoodDemandPerDay: 18.0f,
+                WaterStock: 10.0f,
+                WaterDemandPerDay: 15.0f,
+                WoodStock: 88.0f,
+                WoodDemandPerDay: 22.5f,
+                TaxOwedCoins: 0,
+                TotalWorkers: 119,
+                MaxWorkers: 119,
+                MaxBuildings: 700,
+                DevelopmentStage: "Village",
+                MissingSummary: "Barn: no_worker; Pigsty: no_animal"));
+
+        var payload = builder.Build(npc, CreateWorld(), null, null, null, "How is our village?", gameplayContext: gameplay);
+        var dynamicSystem = payload.Messages[1].Content;
+
+        Assert.Contains("[Village Conditions]", dynamicSystem);
+        Assert.Contains("Village: Oakhaven", dynamicSystem);
+        Assert.Contains("Stage: Village", dynamicSystem);
+        Assert.Contains("Workers: 119/119", dynamicSystem);
+        Assert.Contains("Buildings: 157/700", dynamicSystem);
+        Assert.Contains("Food: 42.5 (demand 18/day)", dynamicSystem);
+        Assert.Contains("Water: 10 (demand 15/day)", dynamicSystem);
+        Assert.Contains("Wood: 88 (demand 22.5/day)", dynamicSystem);
+        Assert.Contains("Missing: <data>Barn: no_worker, Pigsty: no_animal</data>", dynamicSystem);
+        Assert.Contains("Alerts: <data>Low food</data>", dynamicSystem);
+    }
+
+    [Fact]
+    public void Build_PlayerVillagerWithKnownName_IncludesLeaderStatusWeatherRuleAndRichVillageTaskHint()
+    {
+        var ruBuilder = new DialoguePromptBuilder(new CerebrumConfig { EnablePromptCaching = true, Language = "ru", EnableToolCalling = true });
+        var npc = CreateNpc("Rajner") with
+        {
+            IsPlayerVillager = true,
+            KnowsPlayerName = true,
+            KnownPlayerName = "Олег"
+        };
+        var world = CreateWorld("Autumn", 4, 2) with { Weather = "Rain", TimeOfDay = "Evening" };
+
+        var ruPayload = ruBuilder.Build(npc, world, null, null, null, "Есть какая работа?");
+        string stableSystem = ruPayload.Messages[0].Content;
+        string dynamicSystem = ruPayload.Messages[1].Content;
+
+        Assert.Contains("глава и староста твоей деревни", dynamicSystem);
+        Assert.Contains("Олег", dynamicSystem);
+        Assert.Contains("Weather: Rain", dynamicSystem);
+        Assert.Contains("Time of Day: Evening", dynamicSystem);
+        Assert.Contains("Always ground remarks about weather, season, and time of day strictly in [World State]", stableSystem);
+        Assert.Contains("negative percent = discount for the player", stableSystem);
+        Assert.Contains("Even if the village has no deficits", stableSystem);
     }
 }

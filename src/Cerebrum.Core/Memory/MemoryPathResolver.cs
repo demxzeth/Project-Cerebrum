@@ -3,15 +3,17 @@ using System.Text;
 namespace Cerebrum.Core.Memory;
 
 /// <summary>
-/// Resolves per-save sidecar SQLite database paths for Project Cerebrum
+/// Resolves per-save sidecar JSON memory file paths for Project Cerebrum
 /// so dialogue memory is stored outside game save files (zero save bloat).
 /// </summary>
 public static class MemoryPathResolver
 {
     public const string CampaignFileName = "campaign.json";
     public const string RumorsFileName = "rumors.json";
+    public const string PromptsFileName = "prompts.json";
     public const string DatabaseFileName = CampaignFileName;
     public const string SavesDirectoryName = "saves";
+    public const string SaveFolderPrefix = "save_";
     public const string DefaultSaveSlotId = "default";
     private const int MaxSlotNameLength = 64;
 
@@ -85,7 +87,25 @@ public static class MemoryPathResolver
     }
 
     /// <summary>
-    /// Builds the per-save directory path: &lt;baseDataDir&gt;/saves/&lt;sanitizedSaveId&gt;.
+    /// Formats a sanitized save slot identifier into the canonical save directory name (<c>save_&lt;id&gt;</c>).
+    /// Preserves an existing <c>save_</c> prefix instead of doubling it, and maps bare <c>"Save"</c> to <c>"save_slot"</c>.
+    /// </summary>
+    public static string FormatSaveFolderName(string? saveSlotId)
+    {
+        string sanitized = SanitizeSaveSlotId(saveSlotId);
+        // Avoid awkward "save_Save" folder names when the game passes a generic "Save" slot label.
+        if (string.Equals(sanitized, "save", StringComparison.OrdinalIgnoreCase))
+        {
+            return "save_slot";
+        }
+
+        return sanitized.StartsWith(SaveFolderPrefix, StringComparison.OrdinalIgnoreCase)
+            ? sanitized
+            : $"{SaveFolderPrefix}{sanitized}";
+    }
+
+    /// <summary>
+    /// Builds the per-save directory path: &lt;baseDataDir&gt;/saves/save_&lt;sanitizedSaveId&gt;.
     /// </summary>
     public static string ResolveSaveDirectory(string baseDataDir, string? saveSlotId)
     {
@@ -95,8 +115,8 @@ public static class MemoryPathResolver
         }
 
         string savesRoot = Path.GetFullPath(Path.Combine(baseDataDir, SavesDirectoryName));
-        string sanitizedSlot = SanitizeSaveSlotId(saveSlotId);
-        string candidate = Path.GetFullPath(Path.Combine(savesRoot, sanitizedSlot));
+        string folderName = FormatSaveFolderName(saveSlotId);
+        string candidate = Path.GetFullPath(Path.Combine(savesRoot, folderName));
 
         string normalizedRoot = savesRoot.EndsWith(Path.DirectorySeparatorChar)
             ? savesRoot
@@ -117,5 +137,14 @@ public static class MemoryPathResolver
     {
         string saveDirectory = ResolveSaveDirectory(baseDataDir, saveSlotId);
         return Path.Combine(saveDirectory, CampaignFileName);
+    }
+
+    /// <summary>
+    /// Builds the per-save prompts override file path: &lt;baseDataDir&gt;/saves/&lt;sanitizedSaveId&gt;/prompts.json.
+    /// </summary>
+    public static string ResolvePromptsPath(string baseDataDir, string? saveSlotId)
+    {
+        string saveDirectory = ResolveSaveDirectory(baseDataDir, saveSlotId);
+        return Path.Combine(saveDirectory, PromptsFileName);
     }
 }

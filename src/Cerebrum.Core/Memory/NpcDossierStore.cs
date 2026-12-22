@@ -13,6 +13,30 @@ public sealed class NpcInventoryItem
 }
 
 /// <summary>
+/// A co-op visitor (player installation) known to this NPC, keyed by stable GUID.
+/// </summary>
+public sealed class KnownPlayerEntry
+{
+    public string Guid { get; set; } = string.Empty;
+    public string DisplayName { get; set; } = string.Empty;
+    public bool KnowsName { get; set; }
+    public DateTimeOffset FirstSeenUtc { get; set; } = DateTimeOffset.UtcNow;
+}
+
+/// <summary>
+/// Directed relationship entry from this NPC toward another NPC.
+/// </summary>
+public sealed class NpcRelationshipEntry
+{
+    public string TargetNpcId { get; set; } = string.Empty;
+    public string TargetDisplayName { get; set; } = string.Empty;
+    public int Score { get; set; }
+    public string StatusTag { get; set; } = "neutral";
+    public string? LastReason { get; set; }
+    public double UpdatedDay { get; set; }
+}
+
+/// <summary>
 /// Persistent per-NPC JSON dossier capturing profile metadata, player introduction state,
 /// internal thoughts, rolling summary, memory facts, dialogue history, and virtual possessions.
 /// </summary>
@@ -25,13 +49,18 @@ public sealed class NpcDossier
     public string RoleOrOccupation { get; set; } = "Villager";
     public string Settlement { get; set; } = "Valley";
     public string? PersonalityHint { get; set; }
+    public string? VoiceName { get; set; }
     public int Affection { get; set; }
     public int Mood { get; set; } = 50;
+    public int PlayerRelation { get; set; }
+    public List<NpcRelationshipEntry> NpcRelationships { get; set; } = new();
+    public List<long> AppliedRumorBuffIds { get; set; } = new();
     public int Coins { get; set; }
     public bool InventoryInitialized { get; set; }
     public List<NpcInventoryItem> Inventory { get; set; } = new();
     public bool KnowsPlayerName { get; set; }
     public string? KnownPlayerName { get; set; }
+    public List<KnownPlayerEntry> KnownPlayers { get; set; } = new();
     public string? Thoughts { get; set; }
     public string? Summary { get; set; }
     public int SummaryLastUpdatedTurn { get; set; }
@@ -49,7 +78,7 @@ public sealed class NpcDossier
             throw new ArgumentNullException(nameof(profile));
         }
 
-        bool knowsName = KnowsPlayerName || profile.KnowsPlayerName;
+        bool knowsName = KnowsPlayerName || profile.KnowsPlayerName || profile.IsPlayerVillager;
         string? knownName = !string.IsNullOrWhiteSpace(KnownPlayerName)
             ? KnownPlayerName
             : profile.KnownPlayerName;
@@ -63,13 +92,36 @@ public sealed class NpcDossier
             Math.Max(Affection, profile.Affection),
             DialogueHistory.Count);
 
+        IReadOnlyList<KnownPlayerProfile>? knownPlayers = KnownPlayers is { Count: > 0 }
+            ? KnownPlayers
+                .Where(k => !string.IsNullOrWhiteSpace(k.Guid))
+                .Select(k => new KnownPlayerProfile(k.Guid, k.DisplayName ?? string.Empty, k.KnowsName))
+                .ToList()
+            : profile.KnownPlayers;
+
+        IReadOnlyList<NpcRelationshipProfile>? npcRelationships = NpcRelationships is { Count: > 0 }
+            ? NpcRelationships
+                .Where(r => !string.IsNullOrWhiteSpace(r.TargetNpcId))
+                .Select(r => new NpcRelationshipProfile(
+                    r.TargetNpcId,
+                    string.IsNullOrWhiteSpace(r.TargetDisplayName) ? r.TargetNpcId : r.TargetDisplayName,
+                    r.Score,
+                    string.IsNullOrWhiteSpace(r.StatusTag) ? NpcDossierStore.ComputeRelationshipStatusTag(r.Score) : r.StatusTag,
+                    r.LastReason,
+                    r.UpdatedDay))
+                .ToList()
+            : profile.NpcRelationships;
+
         return profile with
         {
             KnowsPlayerName = knowsName,
             KnownPlayerName = knownName,
             Thoughts = thoughts,
             PersonalityHint = personalityHint,
-            RelationshipTier = relationshipTier
+            RelationshipTier = relationshipTier,
+            KnownPlayers = knownPlayers,
+            PlayerRelation = PlayerRelation,
+            NpcRelationships = npcRelationships
         };
     }
 }
@@ -116,6 +168,10 @@ public sealed class NpcDossierStore
         "villager", "peasant", "player", "guest", "friend", "neighbor", "neighbour",
         "here", "just", "from", "not", "very", "really", "looking", "going", "trying", "new"
     };
+
+    private static readonly Regex ReadableNpcIdRegex = new(
+        @"^(?<name>.+)_(?<hash>[0-9a-fA-F]{8})$",
+        RegexOptions.Compiled);
 
     private readonly object _configLock = new();
     private string? _saveDirectory;
@@ -237,7 +293,93 @@ public sealed class NpcDossierStore
     }
 
     /// <summary>
-    /// Resolves &lt;saveDir&gt;/npcs/&lt;sanitizedNpcId&gt;.json for the given NPC.
+    /// Formats the dossier filename on disk: <c>&lt;NPC_NAME&gt; (&lt;NPC_ID&gt;).json</c> for readable IDs
+    /// (e.g. <c>Rajner (a8e0aeff).json</c>), or <c>&lt;sanitizedId&gt;.json</c> otherwise.
+    /// </summary>
+    public static string FormatDossierFileName(string npcId)
+    {
+        string sanitizedId = MemoryPathResolver.SanitizeSaveSlotId(npcId);
+        Match match = ReadableNpcIdRegex.Match(sanitizedId);
+        if (match.Success)
+        {
+            string name = match.Groups["name"].Value.Trim();
+            string hash = match.Groups["hash"].Value.ToLowerInvariant();
+            if (!string.IsNullOrEmpty(name))
+            {
+                return $"{name} ({hash}).json";
+            }
+        }
+
+        return $"{sanitizedId}.json";
+    }
+
+    internal static string ResolveDossierFilePath(string saveDir, string npcId)
+    {
+        string npcsRoot = Path.GetFullPath(Path.Combine(saveDir, NpcsDirectoryName));
+        string fileName = FormatDossierFileName(npcId);
+        string candidate = Path.GetFullPath(Path.Combine(npcsRoot, fileName));
+        EnsureInsideNpcsRoot(npcsRoot, candidate, npcId);
+        return candidate;
+    }
+
+    internal static string ResolveLegacyDossierFilePath(string saveDir, string npcId)
+    {
+        string npcsRoot = Path.GetFullPath(Path.Combine(saveDir, NpcsDirectoryName));
+        string sanitizedId = MemoryPathResolver.SanitizeSaveSlotId(npcId);
+        string candidate = Path.GetFullPath(Path.Combine(npcsRoot, $"{sanitizedId}.json"));
+        EnsureInsideNpcsRoot(npcsRoot, candidate, npcId);
+        return candidate;
+    }
+
+    internal static NpcDossier? ReadDossierWithLegacyFallback(string path, string? legacyPath)
+    {
+        if (File.Exists(path))
+        {
+            return JsonFileStorage.ReadOrDefault<NpcDossier>(path);
+        }
+
+        if (!string.IsNullOrWhiteSpace(legacyPath) &&
+            !string.Equals(path, legacyPath, StringComparison.OrdinalIgnoreCase) &&
+            File.Exists(legacyPath))
+        {
+            return JsonFileStorage.ReadOrDefault<NpcDossier>(legacyPath);
+        }
+
+        return null;
+    }
+
+    internal static void WriteDossierAndMigrateLegacy(string path, string? legacyPath, NpcDossier dossier)
+    {
+        JsonFileStorage.WriteAtomic(path, dossier);
+        if (!string.IsNullOrWhiteSpace(legacyPath) &&
+            !string.Equals(path, legacyPath, StringComparison.OrdinalIgnoreCase) &&
+            File.Exists(legacyPath))
+        {
+            try
+            {
+                File.Delete(legacyPath);
+            }
+            catch
+            {
+                // Best-effort cleanup of migrated legacy dossier file.
+            }
+        }
+    }
+
+    private static void EnsureInsideNpcsRoot(string npcsRoot, string candidate, string npcId)
+    {
+        string normalizedRoot = npcsRoot.EndsWith(Path.DirectorySeparatorChar)
+            ? npcsRoot
+            : npcsRoot + Path.DirectorySeparatorChar;
+
+        if (!candidate.StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException($"Resolved NPC dossier path escaped npcs root: '{npcId}'.");
+        }
+    }
+
+    /// <summary>
+    /// Resolves &lt;saveDir&gt;/npcs/&lt;NPC_NAME&gt; (&lt;NPC_ID&gt;).json for the given NPC.
     /// </summary>
     public string ResolveDossierPath(string npcId)
     {
@@ -247,20 +389,13 @@ public sealed class NpcDossierStore
         }
 
         string saveDir = EnsureSaveDirectory();
-        string npcsRoot = Path.GetFullPath(Path.Combine(saveDir, NpcsDirectoryName));
-        string sanitizedId = MemoryPathResolver.SanitizeSaveSlotId(npcId);
-        string candidate = Path.GetFullPath(Path.Combine(npcsRoot, $"{sanitizedId}.json"));
+        return ResolveDossierFilePath(saveDir, npcId);
+    }
 
-        string normalizedRoot = npcsRoot.EndsWith(Path.DirectorySeparatorChar)
-            ? npcsRoot
-            : npcsRoot + Path.DirectorySeparatorChar;
-
-        if (!candidate.StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase))
-        {
-            throw new InvalidOperationException($"Resolved NPC dossier path escaped npcs root: '{npcId}'.");
-        }
-
-        return candidate;
+    private string ResolveLegacyDossierPath(string npcId)
+    {
+        string saveDir = EnsureSaveDirectory();
+        return ResolveLegacyDossierFilePath(saveDir, npcId);
     }
 
     /// <summary>
@@ -280,11 +415,12 @@ public sealed class NpcDossierStore
         }
 
         string path = ResolveDossierPath(profile.NpcId);
+        string legacyPath = ResolveLegacyDossierPath(profile.NpcId);
         object fileLock = JsonFileStorage.GetLockForPath(path);
 
         lock (fileLock)
         {
-            NpcDossier? existing = TryReadDossierLocked(path);
+            NpcDossier? existing = TryReadDossierLocked(path, legacyPath);
             if (existing is not null)
             {
                 ApplyLiveProfileFields(existing, profile);
@@ -292,7 +428,7 @@ public sealed class NpcDossierStore
             }
 
             NpcDossier created = CreateFromProfile(profile);
-            JsonFileStorage.WriteAtomic(path, created);
+            WriteDossierAndMigrateLegacy(path, legacyPath, created);
             return created;
         }
     }
@@ -314,12 +450,13 @@ public sealed class NpcDossierStore
         }
 
         string path = ResolveDossierPath(dossier.NpcId);
+        string legacyPath = ResolveLegacyDossierPath(dossier.NpcId);
         object fileLock = JsonFileStorage.GetLockForPath(path);
 
         lock (fileLock)
         {
             dossier.UpdatedAtUtc = DateTimeOffset.UtcNow;
-            JsonFileStorage.WriteAtomic(path, dossier);
+            WriteDossierAndMigrateLegacy(path, legacyPath, dossier);
         }
     }
 
@@ -347,11 +484,12 @@ public sealed class NpcDossierStore
         }
 
         string path = ResolveDossierPath(npcId);
+        string legacyPath = ResolveLegacyDossierPath(npcId);
         object fileLock = JsonFileStorage.GetLockForPath(path);
 
         lock (fileLock)
         {
-            NpcDossier dossier = TryReadDossierLocked(path) ?? new NpcDossier
+            NpcDossier dossier = TryReadDossierLocked(path, legacyPath) ?? new NpcDossier
             {
                 NpcId = npcId.Trim(),
                 DisplayName = npcId.Trim()
@@ -361,7 +499,80 @@ public sealed class NpcDossierStore
             dossier.KnownPlayerName = playerName.Trim();
             dossier.UpdatedAtUtc = DateTimeOffset.UtcNow;
 
-            JsonFileStorage.WriteAtomic(path, dossier);
+            WriteDossierAndMigrateLegacy(path, legacyPath, dossier);
+            return dossier;
+        }
+    }
+
+    /// <summary>
+    /// Upserts a co-op visitor entry (keyed by stable player GUID) in the NPC dossier and
+    /// persists it. The legacy single-player fields are only filled when still unset, so
+    /// the first introducing player keeps the legacy slot for backward compatibility.
+    /// </summary>
+    public NpcDossier RecordKnownPlayer(string npcId, string playerGuid, string displayName, bool knowsName)
+    {
+        if (string.IsNullOrWhiteSpace(playerGuid))
+        {
+            throw new ArgumentException("Player GUID cannot be null or whitespace.", nameof(playerGuid));
+        }
+
+        string guid = playerGuid.Trim();
+        string name = string.IsNullOrWhiteSpace(displayName) ? "Player" : displayName.Trim();
+
+        if (JsonFileStorage.IsEphemeralNpc(npcId))
+        {
+            return new NpcDossier
+            {
+                NpcId = npcId?.Trim() ?? string.Empty,
+                DisplayName = npcId?.Trim() ?? string.Empty,
+                KnownPlayers = new List<KnownPlayerEntry>
+                {
+                    new() { Guid = guid, DisplayName = name, KnowsName = knowsName }
+                },
+                KnowsPlayerName = knowsName,
+                KnownPlayerName = knowsName ? name : null,
+                UpdatedAtUtc = DateTimeOffset.UtcNow
+            };
+        }
+
+        string path = ResolveDossierPath(npcId);
+        string legacyPath = ResolveLegacyDossierPath(npcId);
+        object fileLock = JsonFileStorage.GetLockForPath(path);
+
+        lock (fileLock)
+        {
+            NpcDossier dossier = TryReadDossierLocked(path, legacyPath) ?? new NpcDossier
+            {
+                NpcId = npcId.Trim(),
+                DisplayName = npcId.Trim()
+            };
+
+            dossier.KnownPlayers ??= new List<KnownPlayerEntry>();
+            KnownPlayerEntry? entry = dossier.KnownPlayers.FirstOrDefault(
+                k => string.Equals(k.Guid, guid, StringComparison.OrdinalIgnoreCase));
+            if (entry is null)
+            {
+                entry = new KnownPlayerEntry { Guid = guid, DisplayName = name, KnowsName = knowsName };
+                dossier.KnownPlayers.Add(entry);
+            }
+            else
+            {
+                if (!string.IsNullOrWhiteSpace(name))
+                {
+                    entry.DisplayName = name;
+                }
+
+                entry.KnowsName |= knowsName;
+            }
+
+            if (knowsName && !dossier.KnowsPlayerName && string.IsNullOrWhiteSpace(dossier.KnownPlayerName))
+            {
+                dossier.KnowsPlayerName = true;
+                dossier.KnownPlayerName = name;
+            }
+
+            dossier.UpdatedAtUtc = DateTimeOffset.UtcNow;
+            WriteDossierAndMigrateLegacy(path, legacyPath, dossier);
             return dossier;
         }
     }
@@ -386,11 +597,12 @@ public sealed class NpcDossierStore
         }
 
         string path = ResolveDossierPath(profile.NpcId);
+        string legacyPath = ResolveLegacyDossierPath(profile.NpcId);
         object fileLock = JsonFileStorage.GetLockForPath(path);
 
         lock (fileLock)
         {
-            NpcDossier dossier = TryReadDossierLocked(path) ?? CreateFromProfile(profile);
+            NpcDossier dossier = TryReadDossierLocked(path, legacyPath) ?? CreateFromProfile(profile);
             ApplyLiveProfileFields(dossier, profile);
 
             if (string.IsNullOrWhiteSpace(dossier.Thoughts) && !string.IsNullOrWhiteSpace(dossier.Summary))
@@ -399,7 +611,7 @@ public sealed class NpcDossierStore
             }
 
             dossier.UpdatedAtUtc = DateTimeOffset.UtcNow;
-            JsonFileStorage.WriteAtomic(path, dossier);
+            WriteDossierAndMigrateLegacy(path, legacyPath, dossier);
             return dossier;
         }
     }
@@ -438,11 +650,12 @@ public sealed class NpcDossierStore
         }
 
         string path = ResolveDossierPath(profile.NpcId);
+        string legacyPath = ResolveLegacyDossierPath(profile.NpcId);
         object fileLock = JsonFileStorage.GetLockForPath(path);
 
         lock (fileLock)
         {
-            NpcDossier dossier = TryReadDossierLocked(path) ?? CreateFromProfile(profile);
+            NpcDossier dossier = TryReadDossierLocked(path, legacyPath) ?? CreateFromProfile(profile);
             ApplyLiveProfileFields(dossier, profile);
 
             if (memoryStore is not JsonMemoryStore)
@@ -488,7 +701,7 @@ public sealed class NpcDossierStore
 
             dossier.UpdatedAtUtc = DateTimeOffset.UtcNow;
 
-            JsonFileStorage.WriteAtomic(path, dossier);
+            WriteDossierAndMigrateLegacy(path, legacyPath, dossier);
             return dossier;
         }
     }
@@ -610,7 +823,7 @@ public sealed class NpcDossierStore
         dossier.Affection = profile.Affection;
         dossier.Mood = profile.Mood;
 
-        if (!dossier.KnowsPlayerName && profile.KnowsPlayerName)
+        if (!dossier.KnowsPlayerName && (profile.KnowsPlayerName || profile.IsPlayerVillager))
         {
             dossier.KnowsPlayerName = true;
         }
@@ -626,14 +839,219 @@ public sealed class NpcDossierStore
         }
     }
 
-    private static NpcDossier? TryReadDossierLocked(string path)
+    public static string ComputeRelationshipStatusTag(int score)
     {
-        NpcDossier? dossier = JsonFileStorage.ReadOrDefault<NpcDossier>(path);
+        if (score >= 25)
+        {
+            return "friend";
+        }
+
+        if (score <= -40)
+        {
+            return "grudge";
+        }
+
+        if (score <= -15)
+        {
+            return "rival";
+        }
+
+        return "neutral";
+    }
+
+    public int AdjustPlayerRelation(string npcId, int delta, string? reason = null)
+    {
+        if (JsonFileStorage.IsEphemeralNpc(npcId))
+        {
+            return Math.Clamp(delta, -100, 100);
+        }
+
+        string path = ResolveDossierPath(npcId);
+        string legacyPath = ResolveLegacyDossierPath(npcId);
+        object fileLock = JsonFileStorage.GetLockForPath(path);
+        lock (fileLock)
+        {
+            NpcDossier dossier = TryReadDossierLocked(path, legacyPath) ?? new NpcDossier
+            {
+                NpcId = npcId.Trim(),
+                DisplayName = npcId.Trim()
+            };
+
+            dossier.PlayerRelation = Math.Clamp(dossier.PlayerRelation + delta, -100, 100);
+            dossier.UpdatedAtUtc = DateTimeOffset.UtcNow;
+            WriteDossierAndMigrateLegacy(path, legacyPath, dossier);
+            return dossier.PlayerRelation;
+        }
+    }
+
+    public int AdjustMood(string npcId, int delta)
+    {
+        if (JsonFileStorage.IsEphemeralNpc(npcId))
+        {
+            return Math.Clamp(50 + delta, 0, 100);
+        }
+
+        string path = ResolveDossierPath(npcId);
+        string legacyPath = ResolveLegacyDossierPath(npcId);
+        object fileLock = JsonFileStorage.GetLockForPath(path);
+        lock (fileLock)
+        {
+            NpcDossier dossier = TryReadDossierLocked(path, legacyPath) ?? new NpcDossier
+            {
+                NpcId = npcId.Trim(),
+                DisplayName = npcId.Trim()
+            };
+
+            dossier.Mood = Math.Clamp(dossier.Mood + delta, 0, 100);
+            dossier.UpdatedAtUtc = DateTimeOffset.UtcNow;
+            WriteDossierAndMigrateLegacy(path, legacyPath, dossier);
+            return dossier.Mood;
+        }
+    }
+
+    public NpcRelationshipEntry AdjustNpcRelationship(
+        string sourceId,
+        string targetId,
+        string targetName,
+        int delta,
+        string? reason = null,
+        double inGameDay = 0)
+    {
+        if (string.IsNullOrWhiteSpace(targetId))
+        {
+            throw new ArgumentException("Target NPC ID cannot be null or whitespace.", nameof(targetId));
+        }
+
+        string cleanTargetId = targetId.Trim();
+        string cleanTargetName = string.IsNullOrWhiteSpace(targetName) ? cleanTargetId : targetName.Trim();
+
+        if (JsonFileStorage.IsEphemeralNpc(sourceId) || JsonFileStorage.IsEphemeralNpc(cleanTargetId))
+        {
+            int clamped = Math.Clamp(delta, -100, 100);
+            return new NpcRelationshipEntry
+            {
+                TargetNpcId = cleanTargetId,
+                TargetDisplayName = cleanTargetName,
+                Score = clamped,
+                StatusTag = ComputeRelationshipStatusTag(clamped),
+                LastReason = string.IsNullOrWhiteSpace(reason) ? null : reason.Trim(),
+                UpdatedDay = inGameDay
+            };
+        }
+
+        string path = ResolveDossierPath(sourceId);
+        string legacyPath = ResolveLegacyDossierPath(sourceId);
+        object fileLock = JsonFileStorage.GetLockForPath(path);
+        lock (fileLock)
+        {
+            NpcDossier dossier = TryReadDossierLocked(path, legacyPath) ?? new NpcDossier
+            {
+                NpcId = sourceId.Trim(),
+                DisplayName = sourceId.Trim()
+            };
+
+            dossier.NpcRelationships ??= new List<NpcRelationshipEntry>();
+            NpcRelationshipEntry? entry = dossier.NpcRelationships.FirstOrDefault(
+                r => string.Equals(r.TargetNpcId, cleanTargetId, StringComparison.OrdinalIgnoreCase));
+
+            if (entry is null)
+            {
+                entry = new NpcRelationshipEntry
+                {
+                    TargetNpcId = cleanTargetId,
+                    TargetDisplayName = cleanTargetName,
+                    Score = Math.Clamp(delta, -100, 100)
+                };
+                dossier.NpcRelationships.Add(entry);
+            }
+            else
+            {
+                entry.TargetDisplayName = cleanTargetName;
+                entry.Score = Math.Clamp(entry.Score + delta, -100, 100);
+            }
+
+            entry.StatusTag = ComputeRelationshipStatusTag(entry.Score);
+            if (!string.IsNullOrWhiteSpace(reason))
+            {
+                entry.LastReason = reason.Trim();
+            }
+
+            entry.UpdatedDay = inGameDay;
+            dossier.UpdatedAtUtc = DateTimeOffset.UtcNow;
+            WriteDossierAndMigrateLegacy(path, legacyPath, dossier);
+            return entry;
+        }
+    }
+
+    public int ApplyVillageRumorMoodAndRelationBuff(
+        string? settlement,
+        long rumorId,
+        int relationDelta,
+        int moodDelta)
+    {
+        if (rumorId <= 0 || (relationDelta == 0 && moodDelta == 0))
+        {
+            return 0;
+        }
+
+        string saveDir = EnsureSaveDirectory();
+        string npcsRoot = Path.Combine(saveDir, NpcsDirectoryName);
+        if (!Directory.Exists(npcsRoot))
+        {
+            return 0;
+        }
+
+        string cleanSettlement = (settlement ?? string.Empty).Trim();
+        int updatedCount = 0;
+
+        foreach (string filePath in Directory.EnumerateFiles(npcsRoot, "*.json"))
+        {
+            object fileLock = JsonFileStorage.GetLockForPath(filePath);
+            lock (fileLock)
+            {
+                NpcDossier? dossier = TryReadDossierLocked(filePath);
+                if (dossier is null || JsonFileStorage.IsEphemeralNpc(dossier.NpcId))
+                {
+                    continue;
+                }
+
+                if (!string.IsNullOrEmpty(cleanSettlement) &&
+                    !string.Equals(cleanSettlement, "Valley", StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrWhiteSpace(dossier.Settlement) &&
+                    !string.Equals(dossier.Settlement, "Valley", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(dossier.Settlement.Trim(), cleanSettlement, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                dossier.AppliedRumorBuffIds ??= new List<long>();
+                if (dossier.AppliedRumorBuffIds.Contains(rumorId))
+                {
+                    continue;
+                }
+
+                dossier.PlayerRelation = Math.Clamp(dossier.PlayerRelation + relationDelta, -100, 100);
+                dossier.Mood = Math.Clamp(dossier.Mood + moodDelta, 0, 100);
+                dossier.AppliedRumorBuffIds.Add(rumorId);
+                dossier.UpdatedAtUtc = DateTimeOffset.UtcNow;
+                JsonFileStorage.WriteAtomic(filePath, dossier);
+                updatedCount++;
+            }
+        }
+
+        return updatedCount;
+    }
+
+    private static NpcDossier? TryReadDossierLocked(string path, string? legacyPath = null)
+    {
+        NpcDossier? dossier = ReadDossierWithLegacyFallback(path, legacyPath);
         if (dossier is not null)
         {
             dossier.Memories ??= new List<NpcMemoryFact>();
             dossier.DialogueHistory ??= new List<DialogueTurnRecord>();
             dossier.Inventory ??= new List<NpcInventoryItem>();
+            dossier.NpcRelationships ??= new List<NpcRelationshipEntry>();
+            dossier.AppliedRumorBuffIds ??= new List<long>();
             if (IsLegacyVillagerArchetypeHint(dossier.PersonalityHint))
             {
                 dossier.PersonalityHint = null;
@@ -659,15 +1077,16 @@ public sealed class NpcDossierStore
         }
 
         string path = ResolveDossierPath(profile.NpcId);
+        string legacyPath = ResolveLegacyDossierPath(profile.NpcId);
         object fileLock = JsonFileStorage.GetLockForPath(path);
         lock (fileLock)
         {
-            NpcDossier dossier = TryReadDossierLocked(path) ?? CreateFromProfile(profile);
+            NpcDossier dossier = TryReadDossierLocked(path, legacyPath) ?? CreateFromProfile(profile);
             bool seeded = SeedInventoryIfMissing(dossier, profile);
             if (seeded || !File.Exists(path))
             {
                 dossier.UpdatedAtUtc = DateTimeOffset.UtcNow;
-                JsonFileStorage.WriteAtomic(path, dossier);
+                WriteDossierAndMigrateLegacy(path, legacyPath, dossier);
             }
 
             return FormatPossessionsSummary(dossier);
@@ -692,10 +1111,11 @@ public sealed class NpcDossierStore
         }
 
         string path = ResolveDossierPath(profile.NpcId);
+        string legacyPath = ResolveLegacyDossierPath(profile.NpcId);
         object fileLock = JsonFileStorage.GetLockForPath(path);
         lock (fileLock)
         {
-            NpcDossier dossier = TryReadDossierLocked(path) ?? CreateFromProfile(profile);
+            NpcDossier dossier = TryReadDossierLocked(path, legacyPath) ?? CreateFromProfile(profile);
             SeedInventoryIfMissing(dossier, profile);
 
             if (!TryConsumeFromList(dossier.Inventory, needle, count, out matchedRowName))
@@ -704,7 +1124,7 @@ public sealed class NpcDossierStore
             }
 
             dossier.UpdatedAtUtc = DateTimeOffset.UtcNow;
-            JsonFileStorage.WriteAtomic(path, dossier);
+            WriteDossierAndMigrateLegacy(path, legacyPath, dossier);
             return true;
         }
     }
@@ -724,10 +1144,11 @@ public sealed class NpcDossierStore
         string cleanRow = rowName.Trim();
         string cleanDisplay = string.IsNullOrWhiteSpace(displayName) ? cleanRow : displayName.Trim();
         string path = ResolveDossierPath(profile.NpcId);
+        string legacyPath = ResolveLegacyDossierPath(profile.NpcId);
         object fileLock = JsonFileStorage.GetLockForPath(path);
         lock (fileLock)
         {
-            NpcDossier dossier = TryReadDossierLocked(path) ?? CreateFromProfile(profile);
+            NpcDossier dossier = TryReadDossierLocked(path, legacyPath) ?? CreateFromProfile(profile);
             SeedInventoryIfMissing(dossier, profile);
 
             NpcInventoryItem? existing = dossier.Inventory.FirstOrDefault(i =>
@@ -748,7 +1169,7 @@ public sealed class NpcDossierStore
             }
 
             dossier.UpdatedAtUtc = DateTimeOffset.UtcNow;
-            JsonFileStorage.WriteAtomic(path, dossier);
+            WriteDossierAndMigrateLegacy(path, legacyPath, dossier);
         }
     }
 
@@ -760,10 +1181,11 @@ public sealed class NpcDossierStore
         }
 
         string path = ResolveDossierPath(profile.NpcId);
+        string legacyPath = ResolveLegacyDossierPath(profile.NpcId);
         object fileLock = JsonFileStorage.GetLockForPath(path);
         lock (fileLock)
         {
-            NpcDossier dossier = TryReadDossierLocked(path) ?? CreateFromProfile(profile);
+            NpcDossier dossier = TryReadDossierLocked(path, legacyPath) ?? CreateFromProfile(profile);
             ApplyLiveProfileFields(dossier, profile);
             if (affection.HasValue)
             {
@@ -776,7 +1198,7 @@ public sealed class NpcDossierStore
             }
 
             dossier.UpdatedAtUtc = DateTimeOffset.UtcNow;
-            JsonFileStorage.WriteAtomic(path, dossier);
+            WriteDossierAndMigrateLegacy(path, legacyPath, dossier);
         }
     }
 
@@ -803,10 +1225,11 @@ public sealed class NpcDossierStore
         }
 
         string path = ResolveDossierPath(profile.NpcId);
+        string legacyPath = ResolveLegacyDossierPath(profile.NpcId);
         object fileLock = JsonFileStorage.GetLockForPath(path);
         lock (fileLock)
         {
-            NpcDossier dossier = TryReadDossierLocked(path) ?? CreateFromProfile(profile);
+            NpcDossier dossier = TryReadDossierLocked(path, legacyPath) ?? CreateFromProfile(profile);
             SeedInventoryIfMissing(dossier, profile);
             if (dossier.Coins < amount)
             {
@@ -817,7 +1240,7 @@ public sealed class NpcDossierStore
             dossier.Coins -= amount;
             remainingCoins = dossier.Coins;
             dossier.UpdatedAtUtc = DateTimeOffset.UtcNow;
-            JsonFileStorage.WriteAtomic(path, dossier);
+            WriteDossierAndMigrateLegacy(path, legacyPath, dossier);
             return true;
         }
     }
@@ -830,14 +1253,57 @@ public sealed class NpcDossierStore
         }
 
         string path = ResolveDossierPath(profile.NpcId);
+        string legacyPath = ResolveLegacyDossierPath(profile.NpcId);
         object fileLock = JsonFileStorage.GetLockForPath(path);
         lock (fileLock)
         {
-            NpcDossier dossier = TryReadDossierLocked(path) ?? CreateFromProfile(profile);
+            NpcDossier dossier = TryReadDossierLocked(path, legacyPath) ?? CreateFromProfile(profile);
             SeedInventoryIfMissing(dossier, profile);
             dossier.Coins = Math.Max(0, dossier.Coins + amount);
             dossier.UpdatedAtUtc = DateTimeOffset.UtcNow;
-            JsonFileStorage.WriteAtomic(path, dossier);
+            WriteDossierAndMigrateLegacy(path, legacyPath, dossier);
+        }
+    }
+
+    public string? GetVoiceName(string npcId)
+    {
+        if (JsonFileStorage.IsEphemeralNpc(npcId))
+        {
+            return null;
+        }
+
+        string path = ResolveDossierPath(npcId);
+        string legacyPath = ResolveLegacyDossierPath(npcId);
+        object fileLock = JsonFileStorage.GetLockForPath(path);
+        lock (fileLock)
+        {
+            NpcDossier? dossier = TryReadDossierLocked(path, legacyPath);
+            return string.IsNullOrWhiteSpace(dossier?.VoiceName) ? null : dossier!.VoiceName.Trim();
+        }
+    }
+
+    public void SetVoiceName(NpcProfile profile, string voiceName)
+    {
+        if (profile is null || string.IsNullOrWhiteSpace(voiceName) || JsonFileStorage.IsEphemeralNpc(profile.NpcId))
+        {
+            return;
+        }
+
+        string trimmed = voiceName.Trim();
+        string path = ResolveDossierPath(profile.NpcId);
+        string legacyPath = ResolveLegacyDossierPath(profile.NpcId);
+        object fileLock = JsonFileStorage.GetLockForPath(path);
+        lock (fileLock)
+        {
+            NpcDossier dossier = TryReadDossierLocked(path, legacyPath) ?? CreateFromProfile(profile);
+            if (string.Equals(dossier.VoiceName, trimmed, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            dossier.VoiceName = trimmed;
+            dossier.UpdatedAtUtc = DateTimeOffset.UtcNow;
+            WriteDossierAndMigrateLegacy(path, legacyPath, dossier);
         }
     }
 

@@ -55,7 +55,10 @@ public sealed class CompanionAndWorldController : IDisposable
     private string _guideTargetName = string.Empty;
     private GameVector3 _guideDestination;
     private bool _isGuiding;
+    private bool _guideTargetIsBuilding;
     private bool _guidePausedForPlayer;
+    private GameVector3 _guideLastPos;
+    private float _guideStallSeconds;
 
     private bool _disposed;
 
@@ -184,6 +187,7 @@ public sealed class CompanionAndWorldController : IDisposable
         }
 
         GameVector3? dest = _hub.NpcNavigation?.ResolveLandmarkOrBuilding(targetQuery.Trim());
+        bool isBuilding = dest is not null;
         if (dest is null && _hub.Npc is not null)
         {
             foreach (NpcSnapshot npc in _hub.Npc.FindNearbyNpcs(radiusMeters: 250f))
@@ -213,7 +217,10 @@ public sealed class CompanionAndWorldController : IDisposable
             _guideTargetName = targetQuery.Trim();
             _guideDestination = resolvedDestination;
             _isGuiding = true;
+            _guideTargetIsBuilding = isBuilding;
             _guidePausedForPlayer = false;
+            _guideLastPos = GameVector3.Zero;
+            _guideStallSeconds = 0f;
         }
 
         _hub.NpcNavigation?.PauseRoutineAi(npcActorPtr);
@@ -341,12 +348,33 @@ public sealed class CompanionAndWorldController : IDisposable
             }
 
             float distToGoal = guideLocation.Value.DistanceMetersTo(guideDest);
-            if (distToGoal <= 3.0f)
+            bool targetIsBuilding;
+            float stallSeconds;
+            lock (_sync)
+            {
+                targetIsBuilding = _guideTargetIsBuilding;
+                float moved = _guideLastPos.DistanceMetersTo(guideLocation.Value);
+                if (distToGoal <= 8.5f && moved < 0.4f && !wasPaused)
+                {
+                    _guideStallSeconds += CompanionTickSeconds;
+                }
+                else
+                {
+                    _guideStallSeconds = 0f;
+                }
+
+                _guideLastPos = guideLocation.Value;
+                stallSeconds = _guideStallSeconds;
+            }
+
+            float arrivalRadius = targetIsBuilding ? 6.5f : 3.5f;
+            if (distToGoal <= arrivalRadius || (distToGoal <= 8.5f && stallSeconds >= 4.0f))
             {
                 lock (_sync)
                 {
                     _isGuiding = false;
                     _guideActorPtr = 0;
+                    _guideStallSeconds = 0f;
                 }
 
                 _hub.NpcNavigation.StopMovement(guidePtr);
@@ -356,7 +384,7 @@ public sealed class CompanionAndWorldController : IDisposable
                     ? "Мы на месте."
                     : "Here we are.";
                 _hub.WorldSpeechBubble?.ShowBubbleAboveNpc(guidePtr, arrivedMsg, 4.0f);
-                _logger.Info($"[Cerebrum][Guide] '{guideName}' reached destination.");
+                _logger.Info($"[Cerebrum][Guide] '{guideName}' reached destination (dist={distToGoal:0.1}m, stall={stallSeconds:0.1}s).");
                 return;
             }
 

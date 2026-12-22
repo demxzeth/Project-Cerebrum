@@ -7,6 +7,8 @@ using Cerebrum.Core.Localization;
 using Cerebrum.Core.Memory;
 using Cerebrum.Core.Prompts;
 using Cerebrum.Core.Tools;
+using Cerebrum.Mod.Coop;
+using Cerebrum.Core.Coop;
 using Cerebrum.Mod.Gameplay;
 using Longhouse.Butter;
 using Longhouse.Core;
@@ -58,6 +60,10 @@ public sealed class CerebrumModEntry : ModBase
     private string? _lastHealthySaveSlotId;
     private volatile bool _memoryHealthy;
     private volatile bool _pendingNewCampaign;
+    private DateTime _lastNewCampaignStartedUtc = DateTime.MinValue;
+    private string? _pendingOnboardingCampaignDir;
+    private int _onboardingShownThisSession;
+    private int _emoteCapabilitiesDumped;
 
     private CampaignSessionTracker? _campaignTracker;
     private JsonMemoryStore? _memoryStore;
@@ -75,6 +81,9 @@ public sealed class CerebrumModEntry : ModBase
     private LocalHttpTtsClient? _ttsClient;
     private WhisperHttpSttClient? _sttClient;
     private AudioPlaybackService? _audioPlayback;
+    private SpatialVoiceService? _spatialVoice;
+    private GroupDialogueManager? _groupDialogueManager;
+    private IOverlayNotificationService? _overlayNotifications;
     private MicrophoneRecorder? _micRecorder;
     private NpcContextExtractor? _npcExtractor;
     private FreeTextInputController? _inputController;
@@ -86,6 +95,11 @@ public sealed class CerebrumModEntry : ModBase
     private IDisposable? _saveSavingSub;
     private IDisposable? _playerSpawnedSub;
     private IDisposable? _newCampaignSub;
+    private IDisposable? _mgmtFoodHook;
+    private IDisposable? _mgmtWaterHook;
+    private IDisposable? _mgmtWoodHook;
+    private PlayerIdentityStore? _identityStore;
+    private CoopSyncService? _coopSync;
 
     public override void OnLoad(IModContext context)
     {
@@ -134,6 +148,11 @@ public sealed class CerebrumModEntry : ModBase
         SwitchMemoryDatabase(initialCampaignId);
         _rumorService = new RumorService(_memoryStore, msg => Log.Info($"[Cerebrum][Rumor] {msg}"));
         _gameplayHub = new LonghouseGameplayHub(Context.Services, Log);
+        var rawOverlay = Context.Services.GetService(typeof(IOverlayNotificationService)) as IOverlayNotificationService;
+        var audioService = Context.Services.GetService(typeof(IAudioService)) as IAudioService;
+        var gameDispatcher = Context.Services.GetService(typeof(IGameThreadDispatcher)) as IGameThreadDispatcher;
+        _overlayNotifications = new ChatRoutingOverlayService(rawOverlay, _gameplayHub.GameChat, gameDispatcher, GetConfigSnapshot);
+        _spatialVoice = new SpatialVoiceService(audioService, _gameplayHub, Log, gameDispatcher);
 
         var primaryClient = new OpenAiCompatibleLlmClient(_config, configSnapshotProvider: GetConfigSnapshot);
         ILlmClient fallbackClient = new OpenAiCompatibleLlmClient(
@@ -164,9 +183,28 @@ public sealed class CerebrumModEntry : ModBase
         _ambientChatterBridge = new AmbientChatterBridge(_config, _chatterGenerator, _rumorService, Log, GetConfigSnapshot, GetSessionToken);
         _ttsClient = new LocalHttpTtsClient(_config, configSnapshotProvider: GetConfigSnapshot);
         _sttClient = new WhisperHttpSttClient(_config, configSnapshotProvider: GetConfigSnapshot);
-        _audioPlayback = new AudioPlaybackService(Log);
-        _micRecorder = new MicrophoneRecorder(Log);
+        _audioPlayback = new AudioPlaybackService(Log, audioService);
+        _micRecorder = new MicrophoneRecorder(Log, audioService);
+        var hotkeyService = Context.Services.GetService(typeof(IHotkeyService)) as IHotkeyService;
+        var textInputService = Context.Services.GetService(typeof(ITextInputService)) as ITextInputService;
         _npcExtractor = new NpcContextExtractor();
+        _groupDialogueManager = new GroupDialogueManager(
+            _gameplayHub,
+            _llmClient,
+            _memoryStore,
+            _dossierStore,
+            _rumorService,
+            _overlayNotifications,
+            _spatialVoice,
+            _ttsClient,
+            GetWorldContext,
+            GetConfigSnapshot,
+            () => _dialogueBridge?.HasActiveDialogue ?? false,
+            IsMemoryHealthy,
+            Log,
+            Context.Services.GetService(typeof(IGameThreadDispatcher)) as IGameThreadDispatcher,
+            _ambientChatterBridge,
+            hotkeyService);
         _companionController = new CompanionAndWorldController(
             _gameplayHub,
             _memoryStore,
@@ -190,13 +228,15 @@ public sealed class CerebrumModEntry : ModBase
                 _companionController,
                 _memoryStore,
                 () => GameDayCalculator.ComputeInGameDay(_gameplayHub.BuildLiveWorldContext(GetWorldContext())),
-                GetConfigSnapshot);
-            _inputController = new FreeTextInputController(dispatcher, Log)
+                GetConfigSnapshot,
+                _rumorService,
+                _overlayNotifications);
+            _inputController = new FreeTextInputController(dispatcher, Log, textInputService, hotkeyService)
             {
                 Language = _config.Language,
                 IsEnabled = _config.EnableAiDialogue,
                 ToggleHotkeyVk = _config.FreeTextToggleHotkeyVk,
-                IsPushToTalkEnabled = _config.EnableStt,
+                IsPushToTalkEnabled = _config.EnableStt || _config.EnableGeminiLive,
                 PushToTalkVk = _config.SttPushToTalkVk
             };
 
@@ -230,11 +270,14 @@ public sealed class CerebrumModEntry : ModBase
                 {
                     _pendingNewCampaign = true;
                     Log.Info("[Cerebrum][Campaign] New Game menu opened; next PlayerSpawnedEvent will initialize a dedicated campaign folder.");
-                });
+                },
+                overlay: _overlayNotifications,
+                spatialVoice: _spatialVoice);
 
             if (Context.Services.GetService(typeof(UFunctionHookRegistry)) is UFunctionHookRegistry hooks)
             {
                 _dialogueBridge.RegisterHooks(hooks);
+                RegisterManagementUiHooks(hooks);
             }
             else
             {
@@ -245,12 +288,80 @@ public sealed class CerebrumModEntry : ModBase
         {
             Log.Warn("[Cerebrum] IGameThreadDispatcher service not available; AI dialogue bridge disabled.");
         }
+
+        InitializeCoop();
+    }
+
+    private void InitializeCoop()
+    {
+        _identityStore = new PlayerIdentityStore(Context.ModDirectory, msg => Log.Info(msg), msg => Log.Warn(msg));
+        if (Context.Services.GetService(typeof(ICoopTransportService)) is not ICoopTransportService transport)
+        {
+            Log.Warn("[Cerebrum][Coop] ICoopTransportService not available; co-op disabled.");
+            return;
+        }
+
+        if (_memoryStore is null || _dossierStore is null || _promptBuilder is null || _llmClient is null || _summarizer is null)
+        {
+            Log.Warn("[Cerebrum][Coop] Core services not ready; co-op disabled.");
+            return;
+        }
+
+        _coopSync = new CoopSyncService(
+            transport,
+            Log,
+            _identityStore,
+            GetConfigSnapshot,
+            _memoryStore,
+            _dossierStore,
+            _campaignLedger,
+            _rumorService,
+            _promptBuilder,
+            _llmClient,
+            _summarizer,
+            _gameplayHub,
+            GetWorldContext,
+            () => ResolveActiveSlotName(),
+            RebindCoopCampaign,
+            Context.ModDirectory);
+
+        if (_dialogueBridge != null)
+        {
+            _dialogueBridge.CoopHooks = _coopSync;
+        }
+
+        _coopSync.StartForCampaign();
+    }
+
+    private string? ResolveActiveSlotName()
+    {
+        if (Context.Services.GetService(typeof(ISaveSessionService)) is ISaveSessionService saveSession &&
+            !string.IsNullOrWhiteSpace(saveSession.ActiveSaveSlotName))
+        {
+            return saveSession.ActiveSaveSlotName;
+        }
+
+        return GetWorldContext().SaveSlotId;
+    }
+
+    private void RebindCoopCampaign(string campaignId)
+    {
+        string? slotName = ResolveActiveSlotName();
+        if (!string.IsNullOrWhiteSpace(slotName))
+        {
+            _campaignTracker?.BindSlotToCampaign(slotName!.Trim(), campaignId);
+        }
+
+        Log.Info($"[Cerebrum][Coop] Snapshot installed; rebinding local store to campaign '{campaignId}' (slot='{slotName}').");
+        SwitchSessionToCampaign(campaignId);
     }
 
     public override void OnTick(float deltaSeconds)
     {
         _inputController?.EnsureHookInstalledThrottled();
         _companionController?.OnTick(deltaSeconds);
+        _groupDialogueManager?.OnTick(deltaSeconds);
+        _coopSync?.Tick(deltaSeconds);
     }
 
     public override void OnUnload()
@@ -269,6 +380,12 @@ public sealed class CerebrumModEntry : ModBase
         _playerSpawnedSub = null;
         _newCampaignSub?.Dispose();
         _newCampaignSub = null;
+        _mgmtFoodHook?.Dispose();
+        _mgmtWaterHook?.Dispose();
+        _mgmtWoodHook?.Dispose();
+        _mgmtFoodHook = null;
+        _mgmtWaterHook = null;
+        _mgmtWoodHook = null;
 
         lock (_sessionSync)
         {
@@ -285,11 +402,19 @@ public sealed class CerebrumModEntry : ModBase
         _dialogueBridge?.Dispose();
         _dialogueBridge = null;
 
+        _coopSync?.Dispose();
+        _coopSync = null;
+
         _inputController?.Dispose();
         _inputController = null;
 
         _companionController?.Dispose();
         _companionController = null;
+        _groupDialogueManager?.Dispose();
+        _groupDialogueManager = null;
+        _overlayNotifications?.ClearBanner();
+        _spatialVoice?.Dispose();
+        _spatialVoice = null;
         _actionExecutor?.ClearSessionModifiers();
         _actionExecutor = null;
         _gameplayHub = null;
@@ -360,6 +485,12 @@ public sealed class CerebrumModEntry : ModBase
 
         CerebrumConfig initialConfig = GetConfigSnapshot();
         string lang = initialConfig.Language;
+        string catCore = CerebrumStrings.Get(lang, "McmCatCore");
+        string catVoice = CerebrumStrings.Get(lang, "McmCatVoice");
+        string catGroup = CerebrumStrings.Get(lang, "McmCatGroup");
+        string catGameplay = CerebrumStrings.Get(lang, "McmCatGameplay");
+        string catCoop = CerebrumStrings.Get(lang, "McmCatCoop");
+        string catService = CerebrumStrings.Get(lang, "McmCatService");
 
         settings.RegisterBool(
             Context.Manifest.Id,
@@ -376,6 +507,7 @@ public sealed class CerebrumModEntry : ModBase
 
                 Log.Info($"[Cerebrum] MCM EnableAiDialogue = {newValue}");
             });
+        settings.SetSettingMetadata(Context.Manifest.Id, "EnableAiDialogue", catCore, string.Empty);
 
         settings.RegisterBool(
             Context.Manifest.Id,
@@ -387,6 +519,7 @@ public sealed class CerebrumModEntry : ModBase
                 UpdateConfigAndSave(cfg => cfg.EnableStreaming = newValue);
                 Log.Info($"[Cerebrum] MCM EnableStreaming = {newValue}");
             });
+        settings.SetSettingMetadata(Context.Manifest.Id, "EnableStreaming", catCore, string.Empty);
 
         settings.RegisterBool(
             Context.Manifest.Id,
@@ -398,6 +531,7 @@ public sealed class CerebrumModEntry : ModBase
                 UpdateConfigAndSave(cfg => cfg.EnableToolCalling = newValue);
                 Log.Info($"[Cerebrum] MCM EnableToolCalling = {newValue}");
             });
+        settings.SetSettingMetadata(Context.Manifest.Id, "EnableToolCalling", catGameplay, string.Empty);
 
         settings.RegisterBool(
             Context.Manifest.Id,
@@ -409,6 +543,7 @@ public sealed class CerebrumModEntry : ModBase
                 UpdateConfigAndSave(cfg => cfg.EnableInventoryAndCoinActions = newValue);
                 Log.Info($"[Cerebrum] MCM EnableInventoryAndCoinActions = {newValue}");
             });
+        settings.SetSettingMetadata(Context.Manifest.Id, "EnableInventoryAndCoinActions", catGameplay, string.Empty);
 
         settings.RegisterBool(
             Context.Manifest.Id,
@@ -425,6 +560,7 @@ public sealed class CerebrumModEntry : ModBase
 
                 Log.Info($"[Cerebrum] MCM EnableCompanionAndMovementActions = {newValue}");
             });
+        settings.SetSettingMetadata(Context.Manifest.Id, "EnableCompanionAndMovementActions", catGameplay, string.Empty);
 
         settings.RegisterBool(
             Context.Manifest.Id,
@@ -436,6 +572,7 @@ public sealed class CerebrumModEntry : ModBase
                 UpdateConfigAndSave(cfg => cfg.EnableDynamicQuestsAndLoans = newValue);
                 Log.Info($"[Cerebrum] MCM EnableDynamicQuestsAndLoans = {newValue}");
             });
+        settings.SetSettingMetadata(Context.Manifest.Id, "EnableDynamicQuestsAndLoans", catGameplay, string.Empty);
 
         settings.RegisterBool(
             Context.Manifest.Id,
@@ -447,6 +584,7 @@ public sealed class CerebrumModEntry : ModBase
                 UpdateConfigAndSave(cfg => cfg.EnableSocialAndProactiveEvents = newValue);
                 Log.Info($"[Cerebrum] MCM EnableSocialAndProactiveEvents = {newValue}");
             });
+        settings.SetSettingMetadata(Context.Manifest.Id, "EnableSocialAndProactiveEvents", catGameplay, string.Empty);
 
         settings.RegisterBool(
             Context.Manifest.Id,
@@ -458,6 +596,19 @@ public sealed class CerebrumModEntry : ModBase
                 UpdateConfigAndSave(cfg => cfg.EnableAmbientChatter = newValue);
                 Log.Info($"[Cerebrum] MCM EnableAmbientChatter = {newValue}");
             });
+        settings.SetSettingMetadata(Context.Manifest.Id, "EnableAmbientChatter", catGameplay, string.Empty);
+
+        settings.RegisterBool(
+            Context.Manifest.Id,
+            "RouteNotificationsToGameChat",
+            CerebrumStrings.Get(lang, "McmRouteNotificationsToGameChat"),
+            initialConfig.RouteNotificationsToGameChat,
+            newValue =>
+            {
+                UpdateConfigAndSave(cfg => cfg.RouteNotificationsToGameChat = newValue);
+                Log.Info($"[Cerebrum] MCM RouteNotificationsToGameChat = {newValue}");
+            });
+        settings.SetSettingMetadata(Context.Manifest.Id, "RouteNotificationsToGameChat", catGameplay, string.Empty);
 
         settings.RegisterFloat(
             Context.Manifest.Id,
@@ -473,6 +624,7 @@ public sealed class CerebrumModEntry : ModBase
                 UpdateConfigAndSave(cfg => cfg.Temperature = clamped);
                 Log.Info($"[Cerebrum] MCM Temperature = {clamped:F1}");
             });
+        settings.SetSettingMetadata(Context.Manifest.Id, "Temperature", catCore, string.Empty);
 
         settings.RegisterDropdown(
             Context.Manifest.Id,
@@ -492,6 +644,7 @@ public sealed class CerebrumModEntry : ModBase
                     $"[Cerebrum] MCM Provider = '{selectedLabel}' ({preset}): " +
                     $"endpoint='{snap.ResolveChatCompletionsUrl()}', model='{snap.Model}'.");
             });
+        settings.SetSettingMetadata(Context.Manifest.Id, "Provider", catCore, string.Empty);
 
         settings.RegisterString(
             Context.Manifest.Id,
@@ -514,6 +667,7 @@ public sealed class CerebrumModEntry : ModBase
                     $"[Cerebrum] MCM Endpoint URL updated: provider={detected}, " +
                     $"apiBaseUrl='{snap.ApiBaseUrl}', resolved='{snap.ResolveChatCompletionsUrl()}'.");
             });
+        settings.SetSettingMetadata(Context.Manifest.Id, "ApiBaseUrl", catCore, string.Empty);
 
         settings.RegisterString(
             Context.Manifest.Id,
@@ -526,6 +680,7 @@ public sealed class CerebrumModEntry : ModBase
                 CerebrumConfig snap = GetConfigSnapshot();
                 Log.Info($"[Cerebrum] MCM Model updated: model='{snap.Model}'.");
             });
+        settings.SetSettingMetadata(Context.Manifest.Id, "Model", catCore, string.Empty);
 
         settings.RegisterString(
             Context.Manifest.Id,
@@ -546,6 +701,7 @@ public sealed class CerebrumModEntry : ModBase
                     $"length={trimmed.Length}.");
             },
             isPassword: true);
+        settings.SetSettingMetadata(Context.Manifest.Id, "ApiKey", catCore, string.Empty);
 
         int defaultLangIndex = CerebrumStrings.IsRussian(lang) ? 0 : 1;
         settings.RegisterDropdown(
@@ -565,22 +721,103 @@ public sealed class CerebrumModEntry : ModBase
 
                 Log.Info($"[Cerebrum] MCM Language = '{normalized}'");
             });
+        settings.SetSettingMetadata(Context.Manifest.Id, "Language", catCore, string.Empty);
 
-        settings.RegisterBool(
+        // ---- Voice & Audio (unified VoiceOutputEngine / VoiceInputEngine) ----
+
+        string[] voiceOutOptions = { "Off", "GeminiLive", "HttpTts" };
+        int voiceOutIdx = Math.Max(0, Array.FindIndex(voiceOutOptions,
+            o => string.Equals(o, initialConfig.VoiceOutputEngine, StringComparison.OrdinalIgnoreCase)));
+        settings.RegisterDropdown(
             Context.Manifest.Id,
-            "EnableTts",
-            CerebrumStrings.Get(lang, "McmEnableTts"),
-            initialConfig.EnableTts,
-            newValue =>
+            "VoiceOutputEngine",
+            CerebrumStrings.Get(lang, "McmVoiceOutputEngine"),
+            voiceOutOptions,
+            voiceOutIdx,
+            (newIndex, selectedLabel) =>
             {
-                UpdateConfigAndSave(cfg => cfg.EnableTts = newValue);
-                if (!newValue)
+                string engine = voiceOutOptions[Math.Clamp(newIndex, 0, voiceOutOptions.Length - 1)];
+                UpdateConfigAndSave(cfg =>
+                {
+                    cfg.VoiceOutputEngine = engine;
+                    cfg.EnableTts = string.Equals(engine, "HttpTts", StringComparison.OrdinalIgnoreCase);
+                    cfg.EnableGeminiLive =
+                        string.Equals(engine, "GeminiLive", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(cfg.VoiceInputEngine, "GeminiLive", StringComparison.OrdinalIgnoreCase);
+                });
+                if (!string.Equals(engine, "HttpTts", StringComparison.OrdinalIgnoreCase))
                 {
                     _audioPlayback?.Stop();
                 }
 
-                Log.Info($"[Cerebrum] MCM EnableTts = {newValue}");
+                Log.Info($"[Cerebrum] MCM VoiceOutputEngine = '{engine}'");
             });
+        settings.SetSettingMetadata(Context.Manifest.Id, "VoiceOutputEngine", catVoice, string.Empty);
+
+        string[] voiceInOptions = { "Off", "GeminiLive", "WhisperStt" };
+        int voiceInIdx = Math.Max(0, Array.FindIndex(voiceInOptions,
+            o => string.Equals(o, initialConfig.VoiceInputEngine, StringComparison.OrdinalIgnoreCase)));
+        settings.RegisterDropdown(
+            Context.Manifest.Id,
+            "VoiceInputEngine",
+            CerebrumStrings.Get(lang, "McmVoiceInputEngine"),
+            voiceInOptions,
+            voiceInIdx,
+            (newIndex, selectedLabel) =>
+            {
+                string engine = voiceInOptions[Math.Clamp(newIndex, 0, voiceInOptions.Length - 1)];
+                UpdateConfigAndSave(cfg =>
+                {
+                    cfg.VoiceInputEngine = engine;
+                    cfg.EnableStt = string.Equals(engine, "WhisperStt", StringComparison.OrdinalIgnoreCase);
+                    cfg.EnableGeminiLive =
+                        string.Equals(engine, "GeminiLive", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(cfg.VoiceOutputEngine, "GeminiLive", StringComparison.OrdinalIgnoreCase);
+                });
+                if (_inputController != null)
+                {
+                    _inputController.IsPushToTalkEnabled = GetConfigSnapshot().IsAnyVoiceInputEnabled;
+                }
+
+                Log.Info($"[Cerebrum] MCM VoiceInputEngine = '{engine}'");
+            });
+        settings.SetSettingMetadata(Context.Manifest.Id, "VoiceInputEngine", catVoice, string.Empty);
+
+        settings.RegisterString(
+            Context.Manifest.Id,
+            "GeminiLiveApiKey",
+            CerebrumStrings.Get(lang, "McmGeminiLiveApiKey"),
+            initialConfig.GeminiLiveApiKey,
+            newValue =>
+            {
+                string trimmed = (newValue ?? string.Empty).Trim();
+                UpdateConfigAndSave(cfg => cfg.GeminiLiveApiKey = trimmed);
+                Log.Info($"[Cerebrum][GeminiLive] MCM GeminiLiveApiKey updated: isSet={!string.IsNullOrEmpty(trimmed)}, length={trimmed.Length}.");
+            },
+            isPassword: true);
+        settings.SetSettingMetadata(Context.Manifest.Id, "GeminiLiveApiKey", catVoice, string.Empty);
+
+        string[] geminiLiveModels =
+        {
+            "gemini-4-live",
+            "gemini-live-1",
+            "gemini-2.5-flash-native-audio-preview-12-2025"
+        };
+        int liveModelIdx = Math.Max(0, Array.FindIndex(geminiLiveModels,
+            m => string.Equals(m, initialConfig.GeminiLiveModel, StringComparison.OrdinalIgnoreCase)));
+        settings.RegisterDropdown(
+            Context.Manifest.Id,
+            "GeminiLiveModel",
+            CerebrumStrings.Get(lang, "McmGeminiLiveModel"),
+            geminiLiveModels,
+            liveModelIdx,
+            (newIndex, selectedLabel) =>
+            {
+                string model = geminiLiveModels[Math.Clamp(newIndex, 0, geminiLiveModels.Length - 1)];
+                UpdateConfigAndSave(cfg => cfg.GeminiLiveModel = model);
+                Log.Info($"[Cerebrum][GeminiLive] MCM GeminiLiveModel = '{model}'.");
+            });
+        settings.SetSettingMetadata(Context.Manifest.Id, "GeminiLiveModel", catVoice, string.Empty);
 
         settings.RegisterString(
             Context.Manifest.Id,
@@ -593,22 +830,7 @@ public sealed class CerebrumModEntry : ModBase
                 CerebrumConfig snap = GetConfigSnapshot();
                 Log.Info($"[Cerebrum] MCM TtsEndpointUrl = '{snap.TtsEndpointUrl}'");
             });
-
-        settings.RegisterBool(
-            Context.Manifest.Id,
-            "EnableStt",
-            CerebrumStrings.Get(lang, "McmEnableStt"),
-            initialConfig.EnableStt,
-            newValue =>
-            {
-                UpdateConfigAndSave(cfg => cfg.EnableStt = newValue);
-                if (_inputController != null)
-                {
-                    _inputController.IsPushToTalkEnabled = newValue;
-                }
-
-                Log.Info($"[Cerebrum] MCM EnableStt = {newValue}");
-            });
+        settings.SetSettingMetadata(Context.Manifest.Id, "TtsEndpointUrl", catVoice, string.Empty);
 
         settings.RegisterString(
             Context.Manifest.Id,
@@ -621,9 +843,11 @@ public sealed class CerebrumModEntry : ModBase
                 CerebrumConfig snap = GetConfigSnapshot();
                 Log.Info($"[Cerebrum] MCM SttEndpointUrl = '{snap.SttEndpointUrl}'");
             });
+        settings.SetSettingMetadata(Context.Manifest.Id, "SttEndpointUrl", catVoice, string.Empty);
 
         IReadOnlyList<string> micDevices = MicrophoneRecorder.EnumerateInputDevices(
-            CerebrumStrings.Get(lang, "McmMicDefaultWindows"));
+            CerebrumStrings.Get(lang, "McmMicDefaultWindows"),
+            Context.Services.GetService(typeof(IAudioService)) as IAudioService);
         int defaultMicDropdownIdx = Math.Clamp(initialConfig.SttMicrophoneDeviceIndex + 1, 0, Math.Max(0, micDevices.Count - 1));
         settings.RegisterDropdown(
             Context.Manifest.Id,
@@ -637,6 +861,457 @@ public sealed class CerebrumModEntry : ModBase
                 UpdateConfigAndSave(cfg => cfg.SttMicrophoneDeviceIndex = devIdx);
                 Log.Info($"[Cerebrum] MCM SttMicrophone = '{selectedLabel}' (deviceIndex={devIdx}).");
             });
+        settings.SetSettingMetadata(Context.Manifest.Id, "SttMicrophone", catVoice, string.Empty);
+
+        // ---- Co-op settings (Longhouse coop transport) ----
+
+        settings.RegisterBool(
+            Context.Manifest.Id,
+            "CoopEnabled",
+            CerebrumStrings.Get(lang, "McmCoopEnabled"),
+            initialConfig.CoopEnabled,
+            newValue =>
+            {
+                UpdateConfigAndSave(cfg => cfg.CoopEnabled = newValue);
+                Log.Info($"[Cerebrum][Coop] MCM CoopEnabled = {newValue}");
+                _coopSync?.StartForCampaign();
+            });
+        settings.SetSettingMetadata(Context.Manifest.Id, "CoopEnabled", catCoop, string.Empty);
+
+        string[] coopRoleOptions = { "Auto", "Host", "Guest" };
+        int coopRoleIndex = Math.Max(0, Array.FindIndex(coopRoleOptions,
+            o => string.Equals(o, initialConfig.CoopRole, StringComparison.OrdinalIgnoreCase)));
+        settings.RegisterDropdown(
+            Context.Manifest.Id,
+            "CoopRole",
+            CerebrumStrings.Get(lang, "McmCoopRole"),
+            coopRoleOptions,
+            coopRoleIndex,
+            (newIndex, selectedLabel) =>
+            {
+                string role = coopRoleOptions[Math.Clamp(newIndex, 0, coopRoleOptions.Length - 1)];
+                UpdateConfigAndSave(cfg => cfg.CoopRole = role);
+                Log.Info($"[Cerebrum][Coop] MCM CoopRole = '{role}'");
+                _coopSync?.StartForCampaign();
+            });
+        settings.SetSettingMetadata(Context.Manifest.Id, "CoopRole", catCoop, string.Empty);
+
+        settings.RegisterString(
+            Context.Manifest.Id,
+            "CoopHostAddress",
+            CerebrumStrings.Get(lang, "McmCoopHostAddress"),
+            initialConfig.CoopHostAddress,
+            newValue =>
+            {
+                UpdateConfigAndSave(cfg => cfg.CoopHostAddress = (newValue ?? string.Empty).Trim());
+                CerebrumConfig snap = GetConfigSnapshot();
+                Log.Info($"[Cerebrum][Coop] MCM CoopHostAddress = '{snap.CoopHostAddress}'");
+                _coopSync?.StartForCampaign();
+            });
+        settings.SetSettingMetadata(Context.Manifest.Id, "CoopHostAddress", catCoop, string.Empty);
+
+        settings.RegisterString(
+            Context.Manifest.Id,
+            "CoopHostPort",
+            CerebrumStrings.Get(lang, "McmCoopHostPort"),
+            initialConfig.CoopHostPort.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            newValue =>
+            {
+                if (int.TryParse((newValue ?? string.Empty).Trim(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int port))
+                {
+                    UpdateConfigAndSave(cfg => cfg.CoopHostPort = port);
+                    Log.Info($"[Cerebrum][Coop] MCM CoopHostPort = {GetConfigSnapshot().CoopHostPort}");
+                    _coopSync?.StartForCampaign();
+                }
+                else
+                {
+                    Log.Warn($"[Cerebrum][Coop] MCM CoopHostPort ignored invalid value '{newValue}'.");
+                }
+            });
+        settings.SetSettingMetadata(Context.Manifest.Id, "CoopHostPort", catCoop, string.Empty);
+
+        string[] coopLlmOptions = { "Host", "Own" };
+        int coopLlmIndex = Math.Max(0, Array.FindIndex(coopLlmOptions,
+            o => string.Equals(o, initialConfig.CoopLlmSource, StringComparison.OrdinalIgnoreCase)));
+        settings.RegisterDropdown(
+            Context.Manifest.Id,
+            "CoopLlmSource",
+            CerebrumStrings.Get(lang, "McmCoopLlmSource"),
+            coopLlmOptions,
+            coopLlmIndex,
+            (newIndex, selectedLabel) =>
+            {
+                string source = coopLlmOptions[Math.Clamp(newIndex, 0, coopLlmOptions.Length - 1)];
+                UpdateConfigAndSave(cfg => cfg.CoopLlmSource = source);
+                Log.Info($"[Cerebrum][Coop] MCM CoopLlmSource = '{source}' (applies to guest dialogues).");
+            });
+        settings.SetSettingMetadata(Context.Manifest.Id, "CoopLlmSource", catCoop, string.Empty);
+
+        settings.RegisterString(
+            Context.Manifest.Id,
+            "CoopPlayerName",
+            CerebrumStrings.Get(lang, "McmCoopPlayerName"),
+            initialConfig.CoopPlayerNameOverride,
+            newValue =>
+            {
+                UpdateConfigAndSave(cfg => cfg.CoopPlayerNameOverride = (newValue ?? string.Empty).Trim());
+                Log.Info($"[Cerebrum][Coop] MCM CoopPlayerName override = '{GetConfigSnapshot().CoopPlayerNameOverride}'");
+            });
+        settings.SetSettingMetadata(Context.Manifest.Id, "CoopPlayerName", catCoop, string.Empty);
+
+        // ---- Autonomous group NPC dialogues ----
+
+        settings.RegisterBool(
+            Context.Manifest.Id,
+            "EnableAutonomousNpcDialogues",
+            CerebrumStrings.Get(lang, "McmEnableAutonomousNpcDialogues"),
+            initialConfig.EnableAutonomousNpcDialogues,
+            newValue =>
+            {
+                UpdateConfigAndSave(cfg => cfg.EnableAutonomousNpcDialogues = newValue);
+                if (!newValue)
+                {
+                    _groupDialogueManager?.Reset();
+                }
+                else
+                {
+                    _groupDialogueManager?.TriggerSoon(8f);
+                }
+
+                Log.Info($"[Cerebrum][GroupDialogue] MCM EnableAutonomousNpcDialogues = {newValue}");
+            });
+        settings.SetSettingMetadata(Context.Manifest.Id, "EnableAutonomousNpcDialogues", catGroup, string.Empty);
+
+        string[] groupProviderOptions = { "Default", "GeminiLive" };
+        int groupProviderIdx = Math.Max(0, Array.FindIndex(groupProviderOptions,
+            o => string.Equals(o, initialConfig.GroupDialogueProvider, StringComparison.OrdinalIgnoreCase)));
+        settings.RegisterDropdown(
+            Context.Manifest.Id,
+            "GroupDialogueProvider",
+            CerebrumStrings.Get(lang, "McmGroupDialogueProvider"),
+            groupProviderOptions,
+            groupProviderIdx,
+            (newIndex, selectedLabel) =>
+            {
+                string prov = groupProviderOptions[Math.Clamp(newIndex, 0, groupProviderOptions.Length - 1)];
+                UpdateConfigAndSave(cfg => cfg.GroupDialogueProvider = prov);
+                _groupDialogueManager?.TriggerSoon(8f);
+                Log.Info($"[Cerebrum][GroupDialogue] MCM GroupDialogueProvider = '{prov}'");
+            });
+        settings.SetSettingMetadata(Context.Manifest.Id, "GroupDialogueProvider", catGroup, string.Empty);
+
+        settings.RegisterBool(
+            Context.Manifest.Id,
+            "GroupDialogueUseVoice",
+            CerebrumStrings.Get(lang, "McmGroupDialogueUseVoice"),
+            initialConfig.GroupDialogueUseVoice,
+            newValue =>
+            {
+                UpdateConfigAndSave(cfg => cfg.GroupDialogueUseVoice = newValue);
+                Log.Info($"[Cerebrum][GroupDialogue] MCM GroupDialogueUseVoice = {newValue}");
+            });
+        settings.SetSettingMetadata(Context.Manifest.Id, "GroupDialogueUseVoice", catGroup, string.Empty);
+
+        settings.RegisterFloat(
+            Context.Manifest.Id,
+            "AutonomousDialogueIntervalSeconds",
+            CerebrumStrings.Get(lang, "McmAutonomousDialogueInterval"),
+            initialConfig.AutonomousDialogueIntervalSeconds,
+            min: 15f,
+            max: 300f,
+            step: 15f,
+            newValue =>
+            {
+                int clamped = Math.Clamp((int)MathF.Round(newValue), 15, 600);
+                UpdateConfigAndSave(cfg => cfg.AutonomousDialogueIntervalSeconds = clamped);
+                Log.Info($"[Cerebrum][GroupDialogue] MCM AutonomousDialogueIntervalSeconds = {clamped}");
+            });
+        settings.SetSettingMetadata(Context.Manifest.Id, "AutonomousDialogueIntervalSeconds", catGroup, string.Empty);
+
+        settings.RegisterFloat(
+            Context.Manifest.Id,
+            "AutonomousDialogueMaxParticipants",
+            CerebrumStrings.Get(lang, "McmAutonomousDialogueMaxParticipants"),
+            initialConfig.AutonomousDialogueMaxParticipants,
+            min: 2f,
+            max: 5f,
+            step: 1f,
+            newValue =>
+            {
+                int clamped = Math.Clamp((int)MathF.Round(newValue), 2, 5);
+                UpdateConfigAndSave(cfg => cfg.AutonomousDialogueMaxParticipants = clamped);
+                Log.Info($"[Cerebrum][GroupDialogue] MCM AutonomousDialogueMaxParticipants = {clamped}");
+            });
+        settings.SetSettingMetadata(Context.Manifest.Id, "AutonomousDialogueMaxParticipants", catGroup, string.Empty);
+
+        settings.RegisterString(
+            Context.Manifest.Id,
+            "GroupDialogueJoinKeyVk",
+            "Group Join Key (VK)",
+            $"0x{initialConfig.GroupDialogueJoinKeyVk:X}",
+            newValue =>
+            {
+                string trimmed = (newValue ?? string.Empty).Trim();
+                int parsedVk = 0;
+                bool ok = trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+                    ? int.TryParse(trimmed[2..], System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out parsedVk)
+                    : int.TryParse(trimmed, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out parsedVk);
+                if (ok && parsedVk > 0)
+                {
+                    UpdateConfigAndSave(cfg => cfg.GroupDialogueJoinKeyVk = parsedVk);
+                    Log.Info($"[Cerebrum][GroupDialogue] MCM GroupDialogueJoinKeyVk = 0x{parsedVk:X}");
+                }
+                else
+                {
+                    Log.Warn($"[Cerebrum][GroupDialogue] MCM GroupDialogueJoinKeyVk ignored invalid value '{newValue}'.");
+                }
+            });
+        settings.SetSettingMetadata(Context.Manifest.Id, "GroupDialogueJoinKeyVk", catGroup, string.Empty);
+
+        // ---- Service buttons (native UMG MCM) ----
+
+        bool isRu = CerebrumStrings.IsRussian(lang);
+        settings.RegisterButton(
+            Context.Manifest.Id,
+            "TestLlmConnection",
+            isRu ? "Проверить соединение с LLM" : "Test LLM Connection",
+            OnTestLlmConnectionClicked,
+            catService);
+
+        settings.RegisterButton(
+            Context.Manifest.Id,
+            "OpenCurrentSaveFolder",
+            isRu ? "Открыть папку текущего сейва" : "Open Current Save Folder",
+            OnOpenCurrentSaveFolderClicked,
+            catService);
+
+        settings.RegisterButton(
+            Context.Manifest.Id,
+            "DumpNpcEmotes",
+            isRu ? "Дамп эмоций NPC" : "Dump NPC Emotes",
+            () => DumpEmoteCapabilitiesOnce(force: true),
+            catService);
+
+        settings.RegisterBool(
+            Context.Manifest.Id,
+            "EnableDevMode",
+            CerebrumStrings.Get(lang, "McmEnableDevMode"),
+            initialConfig.EnableDevMode,
+            newValue =>
+            {
+                UpdateConfigAndSave(cfg => cfg.EnableDevMode = newValue);
+                Log.Info($"[Cerebrum] MCM EnableDevMode = {newValue}");
+            });
+        settings.SetSettingMetadata(Context.Manifest.Id, "EnableDevMode", catService, string.Empty);
+
+        settings.RegisterButton(
+            Context.Manifest.Id,
+            "ShowOnboarding",
+            CerebrumStrings.Get(lang, "McmShowOnboarding"),
+            () => ShowOnboardingWizard(saveDirForMarker: null, force: true),
+            catService);
+
+        // ---- About & Links ----
+
+        string catAbout = CerebrumStrings.Get(lang, "McmCatAbout");
+        settings.RegisterButton(
+            Context.Manifest.Id,
+            "AboutAuthor",
+            CerebrumStrings.Get(lang, "McmAuthorLabel"),
+            () => OpenExternalUrl("https://github.com/demxzeth"),
+            catAbout);
+
+        settings.RegisterButton(
+            Context.Manifest.Id,
+            "AboutGithub",
+            CerebrumStrings.Get(lang, "McmOpenGithub"),
+            () => OpenExternalUrl("https://github.com/demxzeth/Project-Cerebrum"),
+            catAbout);
+
+        settings.RegisterButton(
+            Context.Manifest.Id,
+            "AboutNexus",
+            CerebrumStrings.Get(lang, "McmOpenNexus"),
+            () => OpenExternalUrl("https://www.nexusmods.com/medievaldynasty/mods/175"),
+            catAbout);
+    }
+
+    private void OpenExternalUrl(string url)
+    {
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url)
+            {
+                UseShellExecute = true
+            });
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[Cerebrum] Failed to open URL '{url}': {ex.Message}");
+        }
+    }
+
+    private void DumpEmoteCapabilitiesOnce(bool force)
+    {
+        if (_gameplayHub?.NpcAnimation is null)
+        {
+            if (force)
+            {
+                _overlayNotifications?.ShowToast("NpcAnimationService unavailable.", OverlayToastSeverity.Warning, 6f);
+            }
+
+            return;
+        }
+
+        if (!force && Interlocked.CompareExchange(ref _emoteCapabilitiesDumped, 1, 0) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            IReadOnlyList<string> emoteCaps = _gameplayHub.NpcAnimation.DumpEmoteCapabilities();
+            Log.Info($"[Cerebrum][Emote] Capabilities ({emoteCaps.Count}): {string.Join(" | ", emoteCaps)}");
+            if (force)
+            {
+                bool ru = CerebrumStrings.IsRussian(GetConfigSnapshot().Language);
+                string msg = ru
+                    ? $"Дамп эмоций NPC записан в лог ({emoteCaps.Count} записей)."
+                    : $"NPC emote capabilities dumped to log ({emoteCaps.Count} entries).";
+                _overlayNotifications?.ShowToast(msg, OverlayToastSeverity.Info, 6f);
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[Cerebrum][Emote] DumpEmoteCapabilities failed: {ex.Message}");
+            if (force)
+            {
+                _overlayNotifications?.ShowToast(ex.Message, OverlayToastSeverity.Error, 6f);
+            }
+        }
+    }
+
+    private void OnTestLlmConnectionClicked()
+    {
+        CerebrumConfig cfg = GetConfigSnapshot();
+        bool ru = CerebrumStrings.IsRussian(cfg.Language);
+        string providerLabel = cfg.IsAntigravityProvider() ? "Antigravity" : cfg.Provider.ToString();
+
+        if (_llmClient is null)
+        {
+            _overlayNotifications?.ShowToast(
+                ru ? "LLM клиент ещё не инициализирован." : "LLM client is not initialized yet.",
+                OverlayToastSeverity.Warning,
+                6f);
+            return;
+        }
+
+        const string toastKey = "cerebrum_llm_test";
+        _overlayNotifications?.ShowOrUpdateToast(
+            toastKey,
+            ru ? $"Проверка соединения с {providerLabel}..." : $"Testing connection to {providerLabel}...",
+            OverlayToastSeverity.Info,
+            45f);
+
+        _ = Task.Run(async () =>
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+                var ping = new[] { new ChatMessage(ChatRole.User, "Reply with OK.") };
+                LlmCompletionResult res = await _llmClient.CompleteChatAsync(ping, includeTools: false, cts.Token).ConfigureAwait(false);
+                sw.Stop();
+                string replyPreview = string.IsNullOrWhiteSpace(res.Content) ? "<empty>" : res.Content.Trim();
+                if (replyPreview.Length > 40) replyPreview = replyPreview[..37] + "...";
+                string okMsg = ru
+                    ? $"{providerLabel}: OK ({sw.ElapsedMilliseconds} мс) — {replyPreview}"
+                    : $"{providerLabel}: OK ({sw.ElapsedMilliseconds} ms) — {replyPreview}";
+                Log.Info($"[Cerebrum][Diagnostics] {okMsg}");
+                _overlayNotifications?.ShowOrUpdateToast(toastKey, okMsg, OverlayToastSeverity.Info, 10f);
+            }
+            catch (Exception ex)
+            {
+                sw.Stop();
+                ClassifiedLlmError classified = LlmErrorClassifier.Classify(ex, cfg.Language, providerLabel);
+                Log.Warn($"[Cerebrum][Diagnostics] LLM test failed ({sw.ElapsedMilliseconds} ms): {classified.UserMessage}");
+                _overlayNotifications?.ShowOrUpdateToast(
+                    toastKey,
+                    classified.UserMessage,
+                    classified.Severity >= 2 ? OverlayToastSeverity.Error : OverlayToastSeverity.Warning,
+                    10f);
+            }
+        });
+    }
+
+    private void ShowOnboardingWizard(string? saveDirForMarker, bool force)
+    {
+        if (_overlayNotifications is null)
+        {
+            return;
+        }
+
+        if (!force && Interlocked.CompareExchange(ref _onboardingShownThisSession, 1, 0) != 0)
+        {
+            return;
+        }
+
+        string lang = GetConfigSnapshot().Language;
+        string cerebrumLogPath = _fileLogger?.LogFilePath ?? Path.Combine(Context.ModDirectory, "cerebrum.log");
+        string longhouseLogPath = Path.Combine(
+            Path.GetFullPath(Path.Combine(Context.ModDirectory, "..", "..")),
+            "Longhouse", "Logs", "longhouse_native.log");
+
+        var pages = new List<string>(7)
+        {
+            CerebrumStrings.Get(lang, "OnboardingPage0", cerebrumLogPath, longhouseLogPath),
+            CerebrumStrings.Get(lang, "OnboardingPage1", cerebrumLogPath, longhouseLogPath),
+            CerebrumStrings.Get(lang, "OnboardingPage2", cerebrumLogPath, longhouseLogPath),
+            CerebrumStrings.Get(lang, "OnboardingPage3", cerebrumLogPath, longhouseLogPath),
+            CerebrumStrings.Get(lang, "OnboardingPage4", cerebrumLogPath, longhouseLogPath),
+            CerebrumStrings.Get(lang, "OnboardingPage5", cerebrumLogPath, longhouseLogPath),
+            CerebrumStrings.Get(lang, "OnboardingPage6", cerebrumLogPath, longhouseLogPath)
+        };
+
+        string title = CerebrumStrings.Get(lang, "OnboardingTitle");
+        string primaryBtn = CerebrumStrings.Get(lang, "OnboardingPrimaryBtn");
+        string closeBtn = CerebrumStrings.Get(lang, "OnboardingCloseBtn");
+
+        _overlayNotifications.ShowModalWizard("cerebrum_onboarding", title, pages, primaryBtn, closeBtn, _ =>
+        {
+            if (!string.IsNullOrWhiteSpace(saveDirForMarker))
+            {
+                try
+                {
+                    Directory.CreateDirectory(saveDirForMarker);
+                    File.WriteAllText(Path.Combine(saveDirForMarker, "onboarding_seen.flag"), DateTimeOffset.UtcNow.ToString("O"));
+                }
+                catch
+                {
+                    // Non-fatal marker write error.
+                }
+            }
+        });
+    }
+
+    private void OnOpenCurrentSaveFolderClicked()
+    {
+        try
+        {
+            string slotId = GetWorldContext().SaveSlotId;
+            string saveDir = MemoryPathResolver.ResolveSaveDirectory(Context.ModDirectory, slotId);
+            Directory.CreateDirectory(saveDir);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", saveDir)
+            {
+                UseShellExecute = true
+            });
+            Log.Info($"[Cerebrum][Diagnostics] Opened save folder: '{saveDir}'.");
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[Cerebrum][Diagnostics] Failed to open save folder: {ex.Message}");
+            _overlayNotifications?.ShowToast(ex.Message, OverlayToastSeverity.Error, 6f);
+        }
     }
 
     private void UpdateConfigAndSave(Action<CerebrumConfig> mutate)
@@ -778,12 +1453,27 @@ public sealed class CerebrumModEntry : ModBase
 
         _saveLoadedSub = eventBus.Subscribe<SaveLoadedEvent>(evt =>
         {
-            _pendingNewCampaign = false;
-            string campaignId = _campaignTracker?.ResolveForLoadedSlot(evt.SaveSlotName, evt.SaveFilePath)
+            if (_pendingNewCampaign || (DateTime.UtcNow - _lastNewCampaignStartedUtc) < TimeSpan.FromSeconds(10))
+            {
+                Log.Info($"[Cerebrum][Campaign] Skipping early SaveLoadedEvent ('{evt.SaveSlotName}') because new campaign start is active.");
+                return;
+            }
+
+            string? worldFingerprint = BuildCurrentWorldFingerprint();
+            string campaignId = _campaignTracker?.ResolveForLoadedSlot(evt.SaveSlotName, evt.SaveFilePath, worldFingerprint)
                 ?? MemoryPathResolver.SanitizeSaveSlotId(evt.SaveSlotName);
             _campaignTracker?.SetActiveCampaign(campaignId);
+            _gameplayHub?.Village?.InvalidateCache();
             long newGen = SwitchSessionToCampaign(campaignId);
-            Log.Info($"[Cerebrum] Save loaded: '{evt.SaveSlotName}' (file='{evt.SaveFilePath}', quickOrAuto={evt.IsQuickOrAutoSave}) -> campaign '{campaignId}' (generation={newGen}).");
+            RefreshWorldContextFromLive();
+            DumpEmoteCapabilitiesOnce(force: false);
+            _groupDialogueManager?.TriggerSoon(20f);
+            Log.Info($"[Cerebrum] Save loaded: '{evt.SaveSlotName}' (file='{evt.SaveFilePath}', quickOrAuto={evt.IsQuickOrAutoSave}, fp='{worldFingerprint}') -> campaign '{campaignId}' (generation={newGen}).");
+
+            if (CampaignSessionTracker.IsPlaceholderFingerprint(worldFingerprint))
+            {
+                ScheduleDeferredFingerprintRecheck(evt.SaveSlotName, evt.SaveFilePath, newGen);
+            }
         });
 
         _saveSavingSub = eventBus.Subscribe<SaveSavingEvent>(evt =>
@@ -810,20 +1500,24 @@ public sealed class CerebrumModEntry : ModBase
         _newCampaignSub = eventBus.Subscribe<NewCampaignStartedEvent>(evt =>
         {
             _pendingNewCampaign = false;
+            _lastNewCampaignStartedUtc = DateTime.UtcNow;
             string campaignId = _campaignTracker?.CreateNewCampaign()
-                ?? $"campaign_{DateTimeOffset.UtcNow:yyyyMMdd_HHmmss}";
+                ?? $"save_{Guid.NewGuid().ToString("N")[..8]}";
             long newGen = SwitchSessionToCampaign(campaignId);
+            RefreshWorldContextFromLive();
             Log.Info($"[Cerebrum][Campaign] NewCampaignStartedEvent ('{evt.WorldKey}'): isolated folder '{campaignId}' (generation={newGen}).");
         });
 
-        _playerSpawnedSub = eventBus.Subscribe<PlayerSpawnedEvent>(_ =>
+        _playerSpawnedSub = eventBus.Subscribe<PlayerSpawnedEvent>(spawnEvt =>
         {
             if (_pendingNewCampaign)
             {
                 _pendingNewCampaign = false;
+                _lastNewCampaignStartedUtc = DateTime.UtcNow;
                 string campaignId = _campaignTracker?.CreateNewCampaign()
-                    ?? $"campaign_{DateTimeOffset.UtcNow:yyyyMMdd_HHmmss}";
+                    ?? $"save_{Guid.NewGuid().ToString("N")[..8]}";
                 long newGen = SwitchSessionToCampaign(campaignId);
+                RefreshWorldContextFromLive();
                 Log.Info($"[Cerebrum][Campaign] Started new campaign in isolated folder '{campaignId}' (generation={newGen}).");
                 return;
             }
@@ -831,13 +1525,30 @@ public sealed class CerebrumModEntry : ModBase
             if (Context.Services.GetService(typeof(ISaveSessionService)) is ISaveSessionService saveSession &&
                 (!string.IsNullOrWhiteSpace(saveSession.ActiveSaveSlotName) || !string.IsNullOrWhiteSpace(saveSession.LastTouchedSaveFilePath)))
             {
-                string resolved = _campaignTracker?.ResolveForLoadedSlot(saveSession.ActiveSaveSlotName, saveSession.LastTouchedSaveFilePath)
+                string? worldFingerprint = BuildCurrentWorldFingerprint();
+                string resolved = _campaignTracker?.ResolveForLoadedSlot(saveSession.ActiveSaveSlotName, saveSession.LastTouchedSaveFilePath, worldFingerprint)
                     ?? MemoryPathResolver.SanitizeSaveSlotId(saveSession.ActiveSaveSlotName);
                 if (!string.Equals(_lastHealthySaveSlotId, resolved, StringComparison.OrdinalIgnoreCase))
                 {
                     long newGen = SwitchSessionToCampaign(resolved);
-                    Log.Info($"[Cerebrum][Campaign] PlayerSpawned resolved active save '{saveSession.ActiveSaveSlotName}' -> campaign '{resolved}' (generation={newGen}).");
+                    RefreshWorldContextFromLive();
+                    Log.Info($"[Cerebrum][Campaign] PlayerSpawned resolved active save '{saveSession.ActiveSaveSlotName}' (fp='{worldFingerprint}') -> campaign '{resolved}' (generation={newGen}).");
                 }
+                else
+                {
+                    RefreshWorldContextFromLive();
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(_pendingOnboardingCampaignDir))
+            {
+                string targetDir = _pendingOnboardingCampaignDir;
+                _pendingOnboardingCampaignDir = null;
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(1500).ConfigureAwait(false);
+                    ShowOnboardingWizard(targetDir, force: false);
+                });
             }
         });
     }
@@ -862,6 +1573,9 @@ public sealed class CerebrumModEntry : ModBase
         }
 
         bool drained = _dialogueBridge?.ResetForSaveChange() ?? true;
+        _gameplayHub?.Village?.InvalidateCache();
+        _groupDialogueManager?.Reset();
+        _spatialVoice?.Stop();
         _companionController?.StopAllActors();
         _actionExecutor?.ClearSessionModifiers();
         _chatterGenerator?.Reset();
@@ -884,7 +1598,95 @@ public sealed class CerebrumModEntry : ModBase
         }
 
         SwitchMemoryDatabase(campaignId);
+        RefreshWorldContextFromLive();
+        _coopSync?.StartForCampaign();
         return newGen;
+    }
+
+    private void RefreshWorldContextFromLive()
+    {
+        try
+        {
+            WorldContext baseCtx;
+            lock (_worldSync)
+            {
+                baseCtx = _worldContext;
+            }
+
+            if (Context.Services.GetService(typeof(IGameLifecycleService)) is IGameLifecycleService lifecycle)
+            {
+                baseCtx = baseCtx with
+                {
+                    Season = lifecycle.CurrentSeason.ToString(),
+                    Year = lifecycle.CurrentYear,
+                    Day = lifecycle.CurrentDay
+                };
+            }
+
+            WorldContext live = _gameplayHub?.BuildLiveWorldContext(baseCtx) ?? baseCtx;
+            lock (_worldSync)
+            {
+                _worldContext = live;
+            }
+        }
+        catch
+        {
+            // Keep previous world context if live query fails.
+        }
+    }
+
+    private void ScheduleDeferredFingerprintRecheck(string? slotName, string? filePath, long expectedGen)
+    {
+        var dispatcher = Context.Services.GetService(typeof(IGameThreadDispatcher)) as IGameThreadDispatcher;
+        if (dispatcher is null)
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(2500).ConfigureAwait(false);
+                if (GetSaveGeneration() != expectedGen)
+                {
+                    return;
+                }
+
+                dispatcher.Enqueue(() =>
+                {
+                    if (GetSaveGeneration() != expectedGen)
+                    {
+                        return;
+                    }
+
+                    _gameplayHub?.Village?.InvalidateCache();
+                    string? freshFp = BuildCurrentWorldFingerprint();
+                    if (CampaignSessionTracker.IsPlaceholderFingerprint(freshFp))
+                    {
+                        return;
+                    }
+
+                    string resolved = _campaignTracker?.ResolveForLoadedSlot(slotName, filePath, freshFp)
+                        ?? MemoryPathResolver.SanitizeSaveSlotId(slotName);
+                    if (!string.Equals(_lastHealthySaveSlotId, resolved, StringComparison.OrdinalIgnoreCase))
+                    {
+                        long nextGen = SwitchSessionToCampaign(resolved);
+                        Log.Info($"[Cerebrum][Campaign] Deferred fingerprint recheck switched '{slotName}' (fp='{freshFp}') -> campaign '{resolved}' (generation={nextGen}).");
+                    }
+                    else
+                    {
+                        RefreshWorldContextFromLive();
+                    }
+
+                    _groupDialogueManager?.TriggerSoon(20f);
+                });
+            }
+            catch
+            {
+                // Non-fatal deferred recheck error.
+            }
+        });
     }
 
     private void SwitchMemoryDatabase(string saveSlotId)
@@ -901,11 +1703,20 @@ public sealed class CerebrumModEntry : ModBase
             try
             {
                 string saveDir = MemoryPathResolver.ResolveSaveDirectory(Context.ModDirectory, sanitizedSlot);
+                string savesRoot = Path.Combine(Context.ModDirectory, MemoryPathResolver.SavesDirectoryName);
+                JsonFileStorage.CleanupStaleTempFiles(savesRoot);
+                JsonFileStorage.CleanupStaleTempFiles(saveDir);
                 _memoryStore.Initialize(saveDir, sanitizedSlot, GetWorldContext().PlayerName);
                 _dossierStore?.SetSaveDirectory(saveDir);
                 _campaignLedger?.SetSaveDirectory(saveDir);
+                LoadPromptTemplatesForSave(sanitizedSlot);
                 _lastHealthySaveSlotId = sanitizedSlot;
                 _memoryHealthy = true;
+                string onboardingFlag = Path.Combine(saveDir, "onboarding_seen.flag");
+                if (!File.Exists(onboardingFlag))
+                {
+                    _pendingOnboardingCampaignDir = saveDir;
+                }
                 Log.Info($"[Cerebrum] JSON memory store ready at '{saveDir}', dossiers at '{Path.Combine(saveDir, "npcs")}'.");
             }
             catch (Exception ex)
@@ -934,23 +1745,102 @@ public sealed class CerebrumModEntry : ModBase
         }
     }
 
+    private string? BuildCurrentWorldFingerprint()
+    {
+        try
+        {
+            string region = _gameplayHub?.WorldEnvironment?.GetCurrentMapRegion() ?? string.Empty;
+            VillageOverviewSnapshot? ov = _gameplayHub?.Village?.GetPlayerVillageOverview();
+            if (ov is null)
+            {
+                return string.IsNullOrWhiteSpace(region) ? null : region;
+            }
+
+            return $"{region}|pop:{ov.PopulationCount}|rep:{(int)MathF.Round(ov.DynastyReputation)}|bld:{ov.BuildingCount}";
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void RegisterManagementUiHooks(UFunctionHookRegistry hooks)
+    {
+        void OnManagementUpdated(UFunctionHookContext ctx)
+        {
+            if (ctx.UObject != 0)
+            {
+                try
+                {
+                    _gameplayHub?.Village?.UpdateFromManagementWidget(ctx.UObject);
+                }
+                catch
+                {
+                    // Ignore transient UMG read errors.
+                }
+            }
+        }
+
+        try
+        {
+            _mgmtFoodHook = hooks.Register(Context.Manifest.Id, "UI_Book_Management_C.UpdateFoodDemand", UFunctionHookPhase.Postfix, OnManagementUpdated);
+            _mgmtWaterHook = hooks.Register(Context.Manifest.Id, "UI_Book_Management_C.UpdateWaterDemand", UFunctionHookPhase.Postfix, OnManagementUpdated);
+            _mgmtWoodHook = hooks.Register(Context.Manifest.Id, "UI_Book_Management_C.UpdateWoodDemand", UFunctionHookPhase.Postfix, OnManagementUpdated);
+            Log.Info("[Cerebrum][Village] Registered UI_Book_Management_C Postfix hooks (Food/Water/Wood demand).");
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[Cerebrum][Village] Failed to register UI_Book_Management_C hooks: {ex.Message}");
+        }
+    }
+
     private void InitializePromptTemplates()
+    {
+        LoadPromptTemplatesForSave(GetWorldContext().SaveSlotId);
+    }
+
+    private void LoadPromptTemplatesForSave(string? saveSlotId)
     {
         lock (_promptsSync)
         {
-            _promptsFilePath = Path.Combine(Context.ModDirectory, "prompts.json");
+            string savePromptsPath = MemoryPathResolver.ResolvePromptsPath(Context.ModDirectory, saveSlotId);
+            string globalPromptsPath = Path.Combine(Context.ModDirectory, MemoryPathResolver.PromptsFileName);
+            _promptsFilePath = savePromptsPath;
+
             try
             {
-                _promptTemplates = PromptTemplates.LoadOrCreate(_promptsFilePath);
-                _promptsLastWriteUtc = File.Exists(_promptsFilePath)
-                    ? File.GetLastWriteTimeUtc(_promptsFilePath)
+                string? saveDir = Path.GetDirectoryName(savePromptsPath);
+                if (!string.IsNullOrWhiteSpace(saveDir))
+                {
+                    Directory.CreateDirectory(saveDir);
+                }
+
+                if (!File.Exists(savePromptsPath))
+                {
+                    if (File.Exists(globalPromptsPath))
+                    {
+                        File.Copy(globalPromptsPath, savePromptsPath, overwrite: false);
+                        Log.Info($"[Cerebrum] Copied global prompts.json into save folder '{savePromptsPath}'.");
+                    }
+                    else
+                    {
+                        PromptTemplates defaults = PromptTemplates.CreateDefault();
+                        defaults.Save(savePromptsPath);
+                        Log.Info($"[Cerebrum] Created default per-save prompts.json at '{savePromptsPath}'.");
+                    }
+                }
+
+                _promptTemplates = PromptTemplates.LoadOrCreate(savePromptsPath);
+                _promptsLastWriteUtc = File.Exists(savePromptsPath)
+                    ? File.GetLastWriteTimeUtc(savePromptsPath)
                     : DateTime.MinValue;
-                Log.Info($"[Cerebrum] Prompt templates loaded from '{_promptsFilePath}'.");
+                Log.Info($"[Cerebrum] Prompt templates loaded for save '{saveSlotId}' from '{savePromptsPath}'.");
             }
             catch (Exception ex)
             {
                 _promptTemplates = PromptTemplates.CreateDefault();
-                Log.Warn($"[Cerebrum] Failed to load prompts.json from '{_promptsFilePath}', using defaults: {ex.Message}");
+                _promptsLastWriteUtc = DateTime.MinValue;
+                Log.Warn($"[Cerebrum] Failed to load prompts.json from '{savePromptsPath}', using defaults: {ex.Message}");
             }
         }
     }

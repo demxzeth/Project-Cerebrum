@@ -348,7 +348,7 @@ public sealed class UmgDialogueButtonInjector
         }
     }
 
-    public bool OpenSubmenu(nint dialoguePtr, ILogger logger, string? language = null)
+    public bool OpenSubmenu(nint dialoguePtr, ILogger logger, string? language = null, bool includeDevMode = false)
     {
         if (dialoguePtr == 0)
         {
@@ -382,7 +382,7 @@ public sealed class UmgDialogueButtonInjector
             string backLabel = CerebrumStrings.Get(language, "BackButtonLabel");
 
             if (!EnsureSubmenuWidget(dialoguePtr, ref _dialogOptionButtonPtr, dialogLabel, logger) ||
-                !EnsureSubmenuWidget(dialoguePtr, ref _devOptionButtonPtr, devLabel, logger) ||
+                (includeDevMode && !EnsureSubmenuWidget(dialoguePtr, ref _devOptionButtonPtr, devLabel, logger)) ||
                 !EnsureSubmenuWidget(dialoguePtr, ref _backOptionButtonPtr, backLabel, logger))
             {
                 return false;
@@ -394,18 +394,22 @@ public sealed class UmgDialogueButtonInjector
                 if (targetCanvas.IsValid)
                 {
                     float submenuBottomY = _cachedBoxPosY - ButtonBaseOffset;
+                    float dialogY = includeDevMode ? submenuBottomY - (2 * SubmenuRowPitch) : submenuBottomY - SubmenuRowPitch;
                     AttachOrPositionSubmenuCanvasButton(
                         targetCanvas,
                         _dialogOptionButtonPtr,
                         ref _dialogOptionSlotPtr,
-                        new UeVector2D(_cachedBoxPosX, submenuBottomY - (2 * SubmenuRowPitch)),
+                        new UeVector2D(_cachedBoxPosX, dialogY),
                         logger);
-                    AttachOrPositionSubmenuCanvasButton(
-                        targetCanvas,
-                        _devOptionButtonPtr,
-                        ref _devOptionSlotPtr,
-                        new UeVector2D(_cachedBoxPosX, submenuBottomY - SubmenuRowPitch),
-                        logger);
+                    if (includeDevMode && _devOptionButtonPtr != 0)
+                    {
+                        AttachOrPositionSubmenuCanvasButton(
+                            targetCanvas,
+                            _devOptionButtonPtr,
+                            ref _devOptionSlotPtr,
+                            new UeVector2D(_cachedBoxPosX, submenuBottomY - SubmenuRowPitch),
+                            logger);
+                    }
                     AttachOrPositionSubmenuCanvasButton(
                         targetCanvas,
                         _backOptionButtonPtr,
@@ -424,7 +428,10 @@ public sealed class UmgDialogueButtonInjector
                 }
 
                 AttachToPanelIfMissing(vbox, _dialogOptionButtonPtr, logger);
-                AttachToPanelIfMissing(vbox, _devOptionButtonPtr, logger);
+                if (includeDevMode && _devOptionButtonPtr != 0)
+                {
+                    AttachToPanelIfMissing(vbox, _devOptionButtonPtr, logger);
+                }
                 AttachToPanelIfMissing(vbox, _backOptionButtonPtr, logger);
                 _attachedInCanvas = false;
             }
@@ -433,7 +440,10 @@ public sealed class UmgDialogueButtonInjector
             SetWidgetVisible(_inputPromptButtonPtr, false);
             SetVanillaResponseAreaVisible(dialogue, false, logger);
             SetWidgetVisible(_dialogOptionButtonPtr, true);
-            SetWidgetVisible(_devOptionButtonPtr, true);
+            if (_devOptionButtonPtr != 0)
+            {
+                SetWidgetVisible(_devOptionButtonPtr, includeDevMode);
+            }
             SetWidgetVisible(_backOptionButtonPtr, true);
             _isInputMenuOpen = false;
             _isSubmenuOpen = true;

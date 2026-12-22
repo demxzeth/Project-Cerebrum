@@ -195,4 +195,48 @@ public sealed class NpcDossierStoreTests : IDisposable
     {
         Assert.Equal(expectedTier, NpcDossierStore.ComputeRelationshipTier(affection, turnCount));
     }
+
+    [Fact]
+    public void FormatDossierFileName_And_LegacyMigration_WorkCleanly()
+    {
+        Assert.Equal("Rajner (a8e0aeff).json", NpcDossierStore.FormatDossierFileName("Rajner_a8e0aeff"));
+        Assert.Equal("npc_alwin.json", NpcDossierStore.FormatDossierFileName("npc_alwin"));
+
+        var store = new NpcDossierStore(_tempDir);
+        string npcsDir = Path.Combine(_tempDir, NpcDossierStore.NpcsDirectoryName);
+        Directory.CreateDirectory(npcsDir);
+
+        string legacyPath = Path.Combine(npcsDir, "Rajner_a8e0aeff.json");
+        string newPath = Path.Combine(npcsDir, "Rajner (a8e0aeff).json");
+        File.WriteAllText(legacyPath, """{"NpcId":"Rajner_a8e0aeff","DisplayName":"Rajner","KnowsPlayerName":true,"KnownPlayerName":"Oleg"}""");
+
+        var profile = new NpcProfile("Rajner_a8e0aeff", "Rajner");
+        NpcDossier loaded = store.LoadOrCreate(profile);
+        Assert.True(loaded.KnowsPlayerName);
+        Assert.Equal("Oleg", loaded.KnownPlayerName);
+
+        store.Save(loaded);
+        Assert.True(File.Exists(newPath));
+        Assert.False(File.Exists(legacyPath));
+    }
+
+    [Fact]
+    public void CleanupStaleTempFiles_DeletesOnlyTmpFiles()
+    {
+        string tmpRoot = Path.Combine(_tempDir, "campaign_index.json.tmp");
+        string nestedDir = Path.Combine(_tempDir, "saves", "save_alpha");
+        Directory.CreateDirectory(nestedDir);
+        string tmpNested = Path.Combine(nestedDir, "campaign.json.1234.tmp");
+        string keepJson = Path.Combine(nestedDir, "campaign.json");
+
+        File.WriteAllText(tmpRoot, "{}");
+        File.WriteAllText(tmpNested, "{}");
+        File.WriteAllText(keepJson, "{}");
+
+        int removed = JsonFileStorage.CleanupStaleTempFiles(_tempDir);
+        Assert.Equal(2, removed);
+        Assert.False(File.Exists(tmpRoot));
+        Assert.False(File.Exists(tmpNested));
+        Assert.True(File.Exists(keepJson));
+    }
 }

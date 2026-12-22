@@ -88,7 +88,7 @@ public sealed class CerebrumFileLogger : ILogger, IDisposable
 
     private void OpenWriterLocked()
     {
-        var stream = new FileStream(LogFilePath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
+        var stream = new FileStream(LogFilePath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
         _currentBytes = stream.Length;
         _writer = new StreamWriter(stream, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false))
         {

@@ -10,6 +10,7 @@ public sealed class ResilientLlmClient : ILlmClient
 {
     private readonly ILlmClient _primaryClient;
     private readonly ILlmClient? _fallbackClient;
+    private readonly Func<string, ILlmClient>? _modelClientFactory;
     private readonly CerebrumConfig _config;
     private readonly Func<CerebrumConfig> _configSnapshotProvider;
     private readonly Action<string>? _logInfo;
@@ -26,12 +27,14 @@ public sealed class ResilientLlmClient : ILlmClient
         Action<string>? logWarn = null,
         Func<TimeSpan, CancellationToken, Task>? delayAsync = null,
         bool disposeClients = true,
-        Func<CerebrumConfig>? configSnapshotProvider = null)
+        Func<CerebrumConfig>? configSnapshotProvider = null,
+        Func<string, ILlmClient>? modelClientFactory = null)
     {
         _primaryClient = primaryClient ?? throw new ArgumentNullException(nameof(primaryClient));
         _config = config ?? throw new ArgumentNullException(nameof(config));
         _configSnapshotProvider = configSnapshotProvider ?? (() => _config);
         _fallbackClient = fallbackClient;
+        _modelClientFactory = modelClientFactory;
         _logInfo = logInfo;
         _logWarn = logWarn;
         _delayAsync = delayAsync ?? Task.Delay;
@@ -91,6 +94,50 @@ public sealed class ResilientLlmClient : ILlmClient
             {
                 lastException = ex;
                 break;
+            }
+        }
+
+        if (_modelClientFactory is not null && cfg.FallbackModels is { Count: > 0 } && !cancellationToken.IsCancellationRequested)
+        {
+            foreach (var fallbackModel in cfg.FallbackModels)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                if (string.IsNullOrWhiteSpace(fallbackModel) ||
+                    string.Equals(fallbackModel.Trim(), cfg.Model?.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                _logWarn?.Invoke(
+                    $"LLM primary model '{cfg.Model}' failed ({lastException?.GetType().Name}: {lastException?.Message}). Trying fallback model '{fallbackModel}'.");
+
+                try
+                {
+                    using var altClient = _modelClientFactory(fallbackModel.Trim());
+                    var altResult = await altClient
+                        .CompleteChatAsync(messages, includeTools, cancellationToken)
+                        .ConfigureAwait(false);
+
+                    overallStopwatch.Stop();
+                    var enrichedAlt = altResult with
+                    {
+                        TotalDuration = overallStopwatch.Elapsed,
+                        ProviderUsed = $"{primaryProviderName}:{fallbackModel.Trim()}",
+                        UsedFallback = true
+                    };
+                    LogTelemetry(enrichedAlt, streaming: false, retriesUsed: maxRetries);
+                    return enrichedAlt;
+                }
+                catch (Exception altEx)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+
+                    lastException = altEx;
+                }
             }
         }
 
@@ -211,6 +258,72 @@ public sealed class ResilientLlmClient : ILlmClient
             {
                 lastException = ex;
                 break;
+            }
+        }
+
+        if (!anyDeltaSent && _modelClientFactory is not null && cfg.FallbackModels is { Count: > 0 } && !cancellationToken.IsCancellationRequested)
+        {
+            foreach (var fallbackModel in cfg.FallbackModels)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                if (string.IsNullOrWhiteSpace(fallbackModel) ||
+                    string.Equals(fallbackModel.Trim(), cfg.Model?.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                _logWarn?.Invoke(
+                    $"LLM stream primary model '{cfg.Model}' failed before first token ({lastException?.GetType().Name}: {lastException?.Message}). Trying fallback model '{fallbackModel}'.");
+
+                TimeSpan? altTtft = null;
+                var altStopwatch = Stopwatch.StartNew();
+
+                void TrackedAltOnDelta(string delta)
+                {
+                    if (!string.IsNullOrEmpty(delta))
+                    {
+                        if (!anyDeltaSent)
+                        {
+                            anyDeltaSent = true;
+                            altTtft = altStopwatch.Elapsed;
+                        }
+
+                        onDelta(delta);
+                    }
+                }
+
+                try
+                {
+                    using var altClient = _modelClientFactory(fallbackModel.Trim());
+                    var altResult = await altClient
+                        .StreamChatAsync(messages, TrackedAltOnDelta, includeTools, cancellationToken)
+                        .ConfigureAwait(false);
+
+                    overallStopwatch.Stop();
+                    var enrichedAlt = altResult with
+                    {
+                        TimeToFirstToken = altTtft ?? altResult.TimeToFirstToken,
+                        TotalDuration = overallStopwatch.Elapsed,
+                        ProviderUsed = $"{primaryProviderName}:{fallbackModel.Trim()}",
+                        UsedFallback = true
+                    };
+                    LogTelemetry(enrichedAlt, streaming: true, retriesUsed: maxRetries);
+                    return enrichedAlt;
+                }
+                catch (Exception altEx)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+
+                    lastException = altEx;
+                    if (anyDeltaSent)
+                    {
+                        break;
+                    }
+                }
             }
         }
 

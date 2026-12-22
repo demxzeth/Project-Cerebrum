@@ -112,7 +112,9 @@ public sealed class JsonMemoryStore : IMemoryStore
         string speakerType,
         string messageText,
         double inGameDay,
-        string? locationId = null)
+        string? locationId = null,
+        string? speakerPlayerGuid = null,
+        string? speakerPlayerName = null)
     {
         if (string.IsNullOrWhiteSpace(speakerType))
         {
@@ -147,7 +149,9 @@ public sealed class JsonMemoryStore : IMemoryStore
                 MessageText: messageText,
                 InGameDay: inGameDay,
                 LocationId: string.IsNullOrWhiteSpace(locationId) ? null : locationId.Trim(),
-                CreatedAtUtc: DateTimeOffset.UtcNow));
+                CreatedAtUtc: DateTimeOffset.UtcNow,
+                SpeakerPlayerGuid: string.IsNullOrWhiteSpace(speakerPlayerGuid) ? null : speakerPlayerGuid.Trim(),
+                SpeakerPlayerName: string.IsNullOrWhiteSpace(speakerPlayerName) ? null : speakerPlayerName.Trim()));
 
             dossier.UpdatedAtUtc = DateTimeOffset.UtcNow;
             JsonFileStorage.WriteAtomic(path, dossier);
@@ -270,7 +274,9 @@ public sealed class JsonMemoryStore : IMemoryStore
         string factKey,
         string factDescription,
         int importance,
-        double recordedDay)
+        double recordedDay,
+        string? playerGuid = null,
+        string? playerName = null)
     {
         if (string.IsNullOrWhiteSpace(factKey))
         {
@@ -319,7 +325,9 @@ public sealed class JsonMemoryStore : IMemoryStore
                 FactDescription: trimmedDescription,
                 Importance: clampedImportance,
                 RecordedDay: recordedDay,
-                DiscussedDay: null);
+                DiscussedDay: null,
+                PlayerGuid: string.IsNullOrWhiteSpace(playerGuid) ? null : playerGuid.Trim(),
+                PlayerName: string.IsNullOrWhiteSpace(playerName) ? null : playerName.Trim());
 
             dossier.Memories.Add(fact);
             dossier.UpdatedAtUtc = DateTimeOffset.UtcNow;
@@ -546,20 +554,13 @@ public sealed class JsonMemoryStore : IMemoryStore
     private string ResolveNpcDossierPath(string npcId)
     {
         string saveDir = EnsureInitialized();
-        string npcsRoot = Path.GetFullPath(Path.Combine(saveDir, NpcDossierStore.NpcsDirectoryName));
-        string sanitizedId = MemoryPathResolver.SanitizeSaveSlotId(npcId);
-        string candidate = Path.GetFullPath(Path.Combine(npcsRoot, $"{sanitizedId}.json"));
+        return NpcDossierStore.ResolveDossierFilePath(saveDir, npcId);
+    }
 
-        string normalizedRoot = npcsRoot.EndsWith(Path.DirectorySeparatorChar)
-            ? npcsRoot
-            : npcsRoot + Path.DirectorySeparatorChar;
-
-        if (!candidate.StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase))
-        {
-            throw new InvalidOperationException($"Resolved NPC dossier path escaped npcs root: '{npcId}'.");
-        }
-
-        return candidate;
+    private string ResolveLegacyNpcDossierPath(string npcId)
+    {
+        string saveDir = EnsureInitialized();
+        return NpcDossierStore.ResolveLegacyDossierFilePath(saveDir, npcId);
     }
 
     private string ResolveRumorsPath()
@@ -589,7 +590,7 @@ public sealed class JsonMemoryStore : IMemoryStore
 
     private static NpcDossier? ReadDossierLocked(string path)
     {
-        NpcDossier? dossier = JsonFileStorage.ReadOrDefault<NpcDossier>(path);
+        NpcDossier? dossier = NpcDossierStore.ReadDossierWithLegacyFallback(path, TryComputeLegacyPath(path));
         if (dossier is not null)
         {
             dossier.Memories ??= new List<NpcMemoryFact>();
@@ -597,6 +598,26 @@ public sealed class JsonMemoryStore : IMemoryStore
         }
 
         return dossier;
+    }
+
+    private static string? TryComputeLegacyPath(string newPath)
+    {
+        string? dir = Path.GetDirectoryName(newPath);
+        string fileName = Path.GetFileNameWithoutExtension(newPath);
+        if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(fileName))
+        {
+            return null;
+        }
+
+        int openParen = fileName.LastIndexOf(" (", StringComparison.Ordinal);
+        if (openParen > 0 && fileName.EndsWith(')') && fileName.Length - openParen - 3 == 8)
+        {
+            string name = fileName[..openParen];
+            string hash = fileName[(openParen + 2)..^1];
+            return Path.Combine(dir, $"{name}_{hash}.json");
+        }
+
+        return null;
     }
 
     private static NpcDossier LoadOrCreateDossierLocked(string path, string npcId)

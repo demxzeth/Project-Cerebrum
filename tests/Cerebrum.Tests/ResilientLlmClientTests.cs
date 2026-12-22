@@ -118,4 +118,108 @@ public sealed class ResilientLlmClientTests
         Assert.All(primary.StreamIncludeTools, Assert.True);
         Assert.Equal([true], fallback.StreamIncludeTools);
     }
+
+    [Fact]
+    public async Task CompleteChatAsync_WhenCancelled_DoesNotTryFallbackModels()
+    {
+        using var cts = new CancellationTokenSource();
+        var fallbackModelsTried = new List<string>();
+        var primary = new CancellingLlmClient(cts);
+        var config = new CerebrumConfig
+        {
+            Model = "primary-model",
+            MaxRetries = 0,
+            FallbackModels = ["fallback-1", "fallback-2"]
+        };
+
+        using var client = new ResilientLlmClient(
+            primary,
+            config,
+            delayAsync: (_, _) => Task.CompletedTask,
+            modelClientFactory: model =>
+            {
+                fallbackModelsTried.Add(model);
+                return new RecordingLlmClient(shouldFail: false);
+            });
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            client.CompleteChatAsync([new ChatMessage(ChatRole.User, "hi")], cts.Token));
+
+        Assert.Empty(fallbackModelsTried);
+    }
+
+    [Fact]
+    public async Task StreamChatAsync_FallsBackToFallbackModelsBeforeFirstChunk()
+    {
+        var primary = new RecordingLlmClient(shouldFail: true);
+        var triedModels = new List<string>();
+        var config = new CerebrumConfig
+        {
+            Model = "primary-model",
+            MaxRetries = 0,
+            FallbackModels = ["fallback-bad", "fallback-good"]
+        };
+
+        using var client = new ResilientLlmClient(
+            primary,
+            config,
+            delayAsync: (_, _) => Task.CompletedTask,
+            modelClientFactory: model =>
+            {
+                triedModels.Add(model);
+                return new RecordingLlmClient(shouldFail: model == "fallback-bad");
+            });
+
+        var chunks = new List<string>();
+        LlmCompletionResult result = await client.StreamChatAsync(
+            [new ChatMessage(ChatRole.User, "hi")],
+            chunks.Add);
+
+        Assert.Equal("ok", result.Content);
+        Assert.True(result.UsedFallback);
+        Assert.Contains("fallback-good", result.ProviderUsed);
+        Assert.Equal(["fallback-bad", "fallback-good"], triedModels);
+        Assert.Equal(["ok"], chunks);
+    }
+
+    private sealed class CancellingLlmClient : ILlmClient
+    {
+        private readonly CancellationTokenSource _cts;
+
+        public CancellingLlmClient(CancellationTokenSource cts) => _cts = cts;
+
+        public Task<LlmCompletionResult> CompleteChatAsync(
+            IReadOnlyList<ChatMessage> messages,
+            CancellationToken cancellationToken = default) =>
+            CompleteChatAsync(messages, includeTools: false, cancellationToken);
+
+        public Task<LlmCompletionResult> CompleteChatAsync(
+            IReadOnlyList<ChatMessage> messages,
+            bool includeTools,
+            CancellationToken cancellationToken = default)
+        {
+            _cts.Cancel();
+            throw new OperationCanceledException(_cts.Token);
+        }
+
+        public Task<LlmCompletionResult> StreamChatAsync(
+            IReadOnlyList<ChatMessage> messages,
+            Action<string> onDelta,
+            CancellationToken cancellationToken = default) =>
+            StreamChatAsync(messages, onDelta, includeTools: false, cancellationToken);
+
+        public Task<LlmCompletionResult> StreamChatAsync(
+            IReadOnlyList<ChatMessage> messages,
+            Action<string> onDelta,
+            bool includeTools,
+            CancellationToken cancellationToken = default)
+        {
+            _cts.Cancel();
+            throw new OperationCanceledException(_cts.Token);
+        }
+
+        public void Dispose()
+        {
+        }
+    }
 }

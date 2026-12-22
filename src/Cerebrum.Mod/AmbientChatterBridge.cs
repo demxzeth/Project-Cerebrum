@@ -27,6 +27,8 @@ public sealed class AmbientChatterBridge : IDisposable
     private readonly Func<CerebrumConfig> _configSnapshotProvider;
     private readonly Func<CancellationToken> _sessionTokenProvider;
     private readonly ConcurrentDictionary<long, Task> _backgroundTasks = new();
+    private readonly ConcurrentQueue<string> _priorityQueue = new();
+    private nint _lastChatterWidgetPtr;
     private long _nextTaskId;
     private volatile bool _disposed;
 
@@ -56,19 +58,79 @@ public sealed class AmbientChatterBridge : IDisposable
         TriggerDailyPoolWarmup(world);
     }
 
-    /// <summary>
-    /// Called on the UE4 Game Thread when a <c>UI_ChatterText</c> widget constructs.
-    /// Dequeues a cached daily line if available; otherwise warms up the daily pool asynchronously.
-    /// </summary>
-    public void OnChatterWidgetConstructed(UObject chatterWidget, WorldContext world)
+    public void EnqueuePriorityChatterLine(string line)
     {
-        if (_disposed || !_configSnapshotProvider().EnableAmbientChatter || !chatterWidget.IsValid)
+        if (_disposed || string.IsNullOrWhiteSpace(line))
         {
             return;
         }
 
+        while (_priorityQueue.Count >= 16 && _priorityQueue.TryDequeue(out _))
+        {
+        }
+
+        _priorityQueue.Enqueue(line.Trim());
+    }
+
+    public bool TryApplyLineToActiveChatterWidget(string line)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(line))
+        {
+            return false;
+        }
+
+        nint ptr = Volatile.Read(ref _lastChatterWidgetPtr);
+        if (ptr == 0)
+        {
+            return false;
+        }
+
         try
         {
+            var widget = new UObject(ptr);
+            if (!widget.IsValid)
+            {
+                Volatile.Write(ref _lastChatterWidgetPtr, 0);
+                return false;
+            }
+
+            return ApplyChatterText(widget, line.Trim());
+        }
+        catch
+        {
+            Volatile.Write(ref _lastChatterWidgetPtr, 0);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Called on the UE4 Game Thread when a <c>UI_ChatterText</c> widget constructs.
+    /// Priority lines (e.g. group dialogues) take precedence over cached daily chatter.
+    /// </summary>
+    public void OnChatterWidgetConstructed(UObject chatterWidget, WorldContext world)
+    {
+        if (_disposed || !chatterWidget.IsValid)
+        {
+            return;
+        }
+
+        Volatile.Write(ref _lastChatterWidgetPtr, chatterWidget.Address);
+
+        try
+        {
+            if (_priorityQueue.TryDequeue(out string? priorityLine) && !string.IsNullOrWhiteSpace(priorityLine))
+            {
+                bool applied = ApplyChatterText(chatterWidget, priorityLine);
+                _logger.Info(
+                    $"[Cerebrum][Chatter] Applied priority chatter line (applied={applied}, widget='{chatterWidget.GetName()}'): \"{priorityLine}\"");
+                return;
+            }
+
+            if (!_configSnapshotProvider().EnableAmbientChatter)
+            {
+                return;
+            }
+
             if (_generator.TryDequeueLine(world, out string line))
             {
                 bool applied = ApplyChatterText(chatterWidget, line);

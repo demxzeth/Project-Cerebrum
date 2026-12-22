@@ -5,10 +5,12 @@ using Cerebrum.Core.Audio;
 using Cerebrum.Core.Config;
 using Cerebrum.Core.Contracts;
 using Cerebrum.Core.Gameplay;
+using Cerebrum.Core.Llm;
 using Cerebrum.Core.Localization;
 using Cerebrum.Core.Memory;
 using Cerebrum.Core.Prompts;
 using Cerebrum.Core.Tools;
+using Cerebrum.Mod.Coop;
 using Cerebrum.Mod.Gameplay;
 using Longhouse.Butter;
 using Longhouse.Core;
@@ -44,6 +46,7 @@ public sealed class DialogueBridge : IDisposable
     private readonly AmbientChatterBridge _ambientChatterBridge;
     private readonly ITtsClient? _ttsClient;
     private readonly ISpeechToTextClient? _sttClient;
+    private readonly GeminiLiveClient _geminiLiveClient = new();
     private readonly AudioPlaybackService? _audioPlayback;
     private readonly MicrophoneRecorder? _micRecorder;
     private readonly Func<WorldContext> _worldContextProvider;
@@ -53,6 +56,8 @@ public sealed class DialogueBridge : IDisposable
     private readonly Func<bool> _isMemoryHealthyProvider;
     private readonly LonghouseGameplayHub? _gameplayHub;
     private readonly CampaignLedger? _campaignLedger;
+    private readonly IOverlayNotificationService? _overlay;
+    private readonly SpatialVoiceService? _spatialVoice;
     private readonly Action? _onNewGameMenuOpened;
     private readonly IGameThreadDispatcher _dispatcher;
     private readonly ILogger _logger;
@@ -76,7 +81,7 @@ public sealed class DialogueBridge : IDisposable
     private Timer? _generatingAnimTimer;
     private int _generatingAnimFrameIndex;
     private const int PostSubmitClickBlockMs = 600;
-    private const int ContextCaptureTimeoutMs = 1500;
+    private const int ContextCaptureTimeoutMs = 4000;
     private long _blockVanillaClicksUntilTicks;
     private nint _cachedContextDialoguePtr;
     private bool _hasCachedContext;
@@ -86,6 +91,7 @@ public sealed class DialogueBridge : IDisposable
     private volatile bool _isDevDialogueMode;
     private volatile bool _isNativeCustomMenuOpen;
     private volatile bool _usingNativeDialogueUi;
+    private volatile bool _isNpcCardVisible;
     private volatile bool _disposed;
 
     public DialogueBridge(
@@ -114,7 +120,9 @@ public sealed class DialogueBridge : IDisposable
         Func<bool>? isMemoryHealthyProvider = null,
         LonghouseGameplayHub? gameplayHub = null,
         CampaignLedger? campaignLedger = null,
-        Action? onNewGameMenuOpened = null)
+        Action? onNewGameMenuOpened = null,
+        IOverlayNotificationService? overlay = null,
+        SpatialVoiceService? spatialVoice = null)
     {
         _modId = modId ?? throw new ArgumentNullException(nameof(modId));
         _config = config ?? throw new ArgumentNullException(nameof(config));
@@ -136,6 +144,8 @@ public sealed class DialogueBridge : IDisposable
         _isMemoryHealthyProvider = isMemoryHealthyProvider ?? (() => true);
         _gameplayHub = gameplayHub;
         _campaignLedger = campaignLedger;
+        _overlay = overlay;
+        _spatialVoice = spatialVoice;
         _onNewGameMenuOpened = onNewGameMenuOpened;
         _dispatcher = dispatcher ?? throw new ArgumentNullException(nameof(dispatcher));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
@@ -152,6 +162,9 @@ public sealed class DialogueBridge : IDisposable
     }
 
     public bool HasActiveDialogue => GetActiveDialoguePtr() != 0;
+
+    /// <summary>Optional co-op hooks (remote host LLM generation + memory attribution/sync).</summary>
+    public ICoopDialogueHooks? CoopHooks { get; set; }
 
     public void RegisterHooks(UFunctionHookRegistry hooks)
     {
@@ -212,6 +225,8 @@ public sealed class DialogueBridge : IDisposable
         _isDevDialogueMode = false;
         _isNativeCustomMenuOpen = false;
         _usingNativeDialogueUi = false;
+        _isNpcCardVisible = false;
+        _overlay?.DismissToast("cerebrum_npc_card");
         _inputController.SetBusy(false);
         _inputController.OnDialogueClosed(0);
         _buttonInjector.Reset();
@@ -245,7 +260,8 @@ public sealed class DialogueBridge : IDisposable
             }
             else if (clsName.Contains(UeCompatibility.ChatterTextClassSubstring, StringComparison.OrdinalIgnoreCase))
             {
-                _ambientChatterBridge.OnChatterWidgetConstructed(obj, _worldContextProvider());
+                WorldContext liveWorld = _gameplayHub?.BuildLiveWorldContext(_worldContextProvider()) ?? _worldContextProvider();
+                _ambientChatterBridge.OnChatterWidgetConstructed(obj, liveWorld);
             }
             else if (clsName.Contains("UI_NewGameConfigurationMenu", StringComparison.OrdinalIgnoreCase))
             {
@@ -291,7 +307,7 @@ public sealed class DialogueBridge : IDisposable
         _inputController.Language = cfg.Language;
         _inputController.IsEnabled = cfg.EnableAiDialogue;
         _inputController.ToggleHotkeyVk = cfg.FreeTextToggleHotkeyVk;
-        _inputController.IsPushToTalkEnabled = cfg.EnableStt;
+        _inputController.IsPushToTalkEnabled = cfg.IsAnyVoiceInputEnabled;
         _inputController.PushToTalkVk = cfg.SttPushToTalkVk;
         _inputController.OnDialogueOpened(dialoguePtr);
         bool hookReady = _inputController.EnsureHookInstalled();
@@ -371,7 +387,7 @@ public sealed class DialogueBridge : IDisposable
             {
                 SuppressConfirmWithFallback(dialoguePtr, true);
                 RefreshNpcProfileIfNeeded(dialoguePtr);
-                _buttonInjector.OpenSubmenu(dialoguePtr, _logger, cfg.Language);
+                _buttonInjector.OpenSubmenu(dialoguePtr, _logger, cfg.Language, cfg.EnableDevMode);
             }
         }
         else if (ctx.UObject == _buttonInjector.DialogOptionButtonPtr && _buttonInjector.DialogOptionButtonPtr != 0)
@@ -521,6 +537,8 @@ public sealed class DialogueBridge : IDisposable
             _isDevDialogueMode = false;
             _isNativeCustomMenuOpen = false;
             _usingNativeDialogueUi = false;
+            _isNpcCardVisible = false;
+            _overlay?.DismissToast("cerebrum_npc_card");
             _audioPlayback?.Stop();
             _micRecorder?.StopAndBuildWav();
             _inputController.SetBusy(false);
@@ -610,7 +628,17 @@ public sealed class DialogueBridge : IDisposable
             if (_dossierStore.IsInitialized)
             {
                 NpcDossier dossier = _dossierStore.LoadOrCreate(npc);
-                return dossier.EnrichProfile(npc);
+                NpcProfile enriched = dossier.EnrichProfile(npc);
+                if (CoopHooks is { } hooks)
+                {
+                    enriched = enriched with
+                    {
+                        CurrentPlayerGuid = hooks.LocalPlayerGuid ?? enriched.CurrentPlayerGuid,
+                        CurrentPlayerDisplayName = hooks.LocalPlayerDisplayName ?? enriched.CurrentPlayerDisplayName
+                    };
+                }
+
+                return enriched;
             }
         }
         catch (Exception ex)
@@ -671,6 +699,10 @@ public sealed class DialogueBridge : IDisposable
                         if (_dossierStore.IsInitialized)
                         {
                             _dossierStore.RecordIntroduction(_activeNpc.NpcId, sanitizedName);
+                            if (CoopHooks is { LocalPlayerGuid: { } introGuid, LocalPlayerDisplayName: { } introDisplayName })
+                            {
+                                _dossierStore.RecordKnownPlayer(_activeNpc.NpcId, introGuid, introDisplayName, knowsName: true);
+                            }
                         }
                     }
                     catch (Exception ex)
@@ -714,6 +746,7 @@ public sealed class DialogueBridge : IDisposable
         CancellationToken cancellationToken = requestCts.Token;
         CerebrumConfig cfg = _configSnapshotProvider();
         string finalDisplayReply = cfg.GetFallbackReply();
+        string? lastValidStreamedPreview = null;
         var sw = Stopwatch.StartNew();
         bool isEphemeralNpc = IsEphemeralNpcId(npc.NpcId);
         bool memoryHealthy = _isMemoryHealthyProvider();
@@ -733,6 +766,34 @@ public sealed class DialogueBridge : IDisposable
             }
 
             double inGameDay = GameDayCalculator.ComputeInGameDay(world);
+
+            // Co-op guest in host-LLM mode: the host generates the reply (serialized per NPC,
+            // single memory writer) and returns only the final text; tools stay local-only.
+            if (!isDevMode && CoopHooks is { ShouldUseRemoteLlm: true } coopHooks)
+            {
+                string? remoteReply = await coopHooks.GenerateRemoteReplyAsync(npc, playerMessage, world, cancellationToken).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(remoteReply))
+                {
+                    finalDisplayReply = DialoguePromptBuilder.ExtractAsideRemark(
+                        DialoguePromptBuilder.StripMemoryRecallMarkers(remoteReply.Trim()),
+                        out _,
+                        out _);
+                    if (string.IsNullOrWhiteSpace(finalDisplayReply))
+                    {
+                        finalDisplayReply = cfg.GetFallbackReply();
+                    }
+
+                    _logger.Info($"[Cerebrum][Coop] Remote host reply received for npc='{npc.NpcId}' (len={finalDisplayReply.Length}).");
+                    if (saveGeneration == _saveGenerationProvider() && !cancellationToken.IsCancellationRequested)
+                    {
+                        TriggerNpcTtsAsync(dialoguePtr, npc, finalDisplayReply);
+                    }
+
+                    return;
+                }
+
+                _logger.Warn("[Cerebrum][Coop] Remote host generation returned nothing; falling back to local generation.");
+            }
 
             bool useMemory = !isEphemeralNpc && memoryHealthy;
             ConversationSummary? summary = useMemory ? _memoryStore.GetSummary(npc.NpcId) : null;
@@ -783,6 +844,7 @@ public sealed class DialogueBridge : IDisposable
                                     DialoguePromptBuilder.StripMemoryRecallMarkers(streamBuffer.ToString())));
                             if (!string.IsNullOrWhiteSpace(preview))
                             {
+                                Volatile.Write(ref lastValidStreamedPreview, preview);
                                 StopGeneratingAnimation();
                                 _inputController.UpdateStreamingText(dialoguePtr, preview);
                             }
@@ -894,6 +956,13 @@ public sealed class DialogueBridge : IDisposable
                     }
                 }
 
+                withoutAside = DialogueReplyGuard.ResolveFinalReply(
+                    withoutAside,
+                    Volatile.Read(ref lastValidStreamedPreview),
+                    hadToolCalls: mergedToolCalls.Count > 0,
+                    failedAfterStream: false,
+                    cfg.GetFallbackReply());
+
                 finalDisplayReply = string.IsNullOrWhiteSpace(withoutAside) ? cfg.GetFallbackReply() : withoutAside;
 
                 if (!string.IsNullOrWhiteSpace(asideText) &&
@@ -924,9 +993,23 @@ public sealed class DialogueBridge : IDisposable
 
                 if (useMemory && !isDevMode && saveGeneration == _saveGenerationProvider())
                 {
-                    _memoryStore.AppendTurn(npc.NpcId, "Player", playerMessage, inGameDay, npc.Settlement);
+                    _memoryStore.AppendTurn(
+                        npc.NpcId,
+                        "Player",
+                        playerMessage,
+                        inGameDay,
+                        npc.Settlement,
+                        CoopHooks?.LocalPlayerGuid,
+                        CoopHooks?.LocalPlayerDisplayName);
                     _memoryStore.AppendTurn(npc.NpcId, "Npc", finalDisplayReply, inGameDay, npc.Settlement);
                     _campaignLedger?.RecordSpokenDay(npc.NpcId, inGameDay);
+
+                    if (CoopHooks is { LocalPlayerGuid: { } playerGuid, LocalPlayerDisplayName: { } playerDisplayName })
+                    {
+                        bool knowsThisPlayer = npc.KnowsPlayerName &&
+                            string.Equals(npc.KnownPlayerName, playerDisplayName, StringComparison.OrdinalIgnoreCase);
+                        _dossierStore.RecordKnownPlayer(npc.NpcId, playerGuid, playerDisplayName, knowsThisPlayer);
+                    }
 
                     SyncNpcDossierSafe(npc);
 
@@ -939,7 +1022,11 @@ public sealed class DialogueBridge : IDisposable
                         isSessionStillValid: () =>
                             !_disposed &&
                             !cancellationToken.IsCancellationRequested &&
-                            saveGeneration == _saveGenerationProvider());
+                            saveGeneration == _saveGenerationProvider(),
+                        playerGuid: CoopHooks?.LocalPlayerGuid,
+                        playerName: CoopHooks?.LocalPlayerDisplayName);
+
+                    CoopHooks?.OnDialogueMemoryWritten(npc.NpcId);
                 }
                 else if (!isDevMode && isEphemeralNpc)
                 {
@@ -953,6 +1040,17 @@ public sealed class DialogueBridge : IDisposable
                     TriggerNpcTtsAsync(dialoguePtr, npc, spokenReply);
                 }
             }
+            else if (Volatile.Read(ref lastValidStreamedPreview) is { Length: > 0 } streamedOnly)
+            {
+                // Keep already streamed preview instead of replacing with fallback stub.
+                finalDisplayReply = DialogueReplyGuard.ResolveFinalReply(
+                    null,
+                    streamedOnly,
+                    hadToolCalls: false,
+                    failedAfterStream: false,
+                    cfg.GetFallbackReply());
+                _logger.Warn($"[Cerebrum] LLM request #{requestId} returned empty final content after streaming; preserving streamed preview (len={finalDisplayReply.Length}).");
+            }
         }
         catch (OperationCanceledException)
         {
@@ -962,7 +1060,20 @@ public sealed class DialogueBridge : IDisposable
         catch (Exception ex)
         {
             _logger.Error($"[Cerebrum] LLM generation #{requestId} failed for NPC '{npc.NpcId}' after {sw.ElapsedMilliseconds}ms: {ex.Message}");
-            finalDisplayReply = cfg.GetFallbackReply();
+            string? preservedPreview = Volatile.Read(ref lastValidStreamedPreview);
+            finalDisplayReply = DialogueReplyGuard.ResolveFinalReply(
+                null,
+                preservedPreview,
+                hadToolCalls: false,
+                failedAfterStream: !string.IsNullOrWhiteSpace(preservedPreview),
+                cfg.GetFallbackReply());
+            if (!string.IsNullOrWhiteSpace(preservedPreview))
+            {
+                _logger.Warn($"[Cerebrum] Preserving streamed preview (len={preservedPreview.Length}) after post-stream error.");
+            }
+
+            string providerLabel = cfg.IsAntigravityProvider() ? "Antigravity" : cfg.Provider.ToString();
+            NotifyErrorToast(ex, cfg.Language, providerLabel);
         }
         finally
         {
@@ -1193,15 +1304,18 @@ public sealed class DialogueBridge : IDisposable
 
         if (_usingNativeDialogueUi && _gameplayHub?.DialogueUi is { } ui)
         {
-            var items = new CustomDialogueMenuItem[]
+            var itemsList = new List<CustomDialogueMenuItem>(3)
             {
-                new("pc_dialog", CerebrumStrings.Get(lang, "DialogButtonLabel"), OnNativeDialogSelected, IsInteractive: true),
-                new("pc_dev", CerebrumStrings.Get(lang, "DevDialogButtonLabel"), OnNativeDevDialogSelected, IsInteractive: true),
-                new("pc_back", CerebrumStrings.Get(lang, "BackButtonLabel"), OnNativeBackSelected, IsInteractive: true)
+                new("pc_dialog", CerebrumStrings.Get(lang, "DialogButtonLabel"), OnNativeDialogSelected, IsInteractive: true)
             };
+            if (cfg.EnableDevMode)
+            {
+                itemsList.Add(new("pc_dev", CerebrumStrings.Get(lang, "DevDialogButtonLabel"), OnNativeDevDialogSelected, IsInteractive: true));
+            }
+            itemsList.Add(new("pc_back", CerebrumStrings.Get(lang, "BackButtonLabel"), OnNativeBackSelected, IsInteractive: true));
 
             _isNativeCustomMenuOpen = true;
-            if (ui.ShowCustomDialogueOptions(dialoguePtr, items))
+            if (ui.ShowCustomDialogueOptions(dialoguePtr, itemsList.ToArray()))
             {
                 SuppressConfirmWithFallback(dialoguePtr, true);
                 return;
@@ -1209,7 +1323,7 @@ public sealed class DialogueBridge : IDisposable
         }
 
         _isNativeCustomMenuOpen = false;
-        _buttonInjector.OpenSubmenu(dialoguePtr, _logger, lang);
+        _buttonInjector.OpenSubmenu(dialoguePtr, _logger, lang, cfg.EnableDevMode);
     }
 
     private void OpenNativeInputMenu(nint dialoguePtr)
@@ -1343,56 +1457,16 @@ public sealed class DialogueBridge : IDisposable
             return;
         }
 
+        if (_isNpcCardVisible)
+        {
+            _isNpcCardVisible = false;
+            _overlay?.DismissToast("cerebrum_npc_card");
+            return;
+        }
+
         CerebrumConfig cfg = _configSnapshotProvider();
         string lang = cfg.Language;
 
-        NpcProfile npc;
-        lock (_stateSync)
-        {
-            npc = _activeNpc;
-        }
-
-        string title = CerebrumStrings.Get(lang, "NpcCardTitle");
-        string tier = string.IsNullOrWhiteSpace(npc.RelationshipTier)
-            ? NpcDossierStore.ComputeRelationshipTier(npc.Affection, 0)
-            : npc.RelationshipTier;
-
-        var lines = new List<string>(6)
-        {
-            $"{npc.DisplayName} ({npc.RoleOrOccupation}) — {tier}",
-            $"Affection: {npc.Affection} | Mood: {npc.Mood}" + (npc.Age.HasValue ? $" | Age: {npc.Age.Value}" : string.Empty)
-        };
-
-        if (npc.Skills is { Count: > 0 })
-        {
-            string skillsLabel = CerebrumStrings.Get(lang, "NpcCardSkills");
-            string skillsText = string.Join(", ", npc.Skills.OrderByDescending(k => k.Value).Take(6).Select(k => $"{k.Key}:{k.Value}"));
-            lines.Add($"{skillsLabel}: {skillsText}");
-        }
-
-        if (!IsEphemeralNpcId(npc.NpcId) && _isMemoryHealthyProvider())
-        {
-            IReadOnlyList<DialogueTurnRecord> recent = _memoryStore.GetRecentTurns(npc.NpcId, 3);
-            if (recent.Count > 0)
-            {
-                foreach (DialogueTurnRecord turn in recent)
-                {
-                    string speaker = string.Equals(turn.SpeakerType, "Player", StringComparison.OrdinalIgnoreCase)
-                        ? CerebrumStrings.Get(lang, "InputPrefix").TrimEnd(':', ' ')
-                        : npc.DisplayName;
-                    string snippet = turn.MessageText.Length > 60
-                        ? turn.MessageText[..57] + "..."
-                        : turn.MessageText;
-                    lines.Add($"{speaker}: {snippet}");
-                }
-            }
-            else
-            {
-                lines.Add(CerebrumStrings.Get(lang, "NpcCardNoHistory"));
-            }
-        }
-
-        string body = string.Join("\n", lines);
         _dispatcher.Enqueue(() =>
         {
             if (_disposed || dialoguePtr != GetActiveDialoguePtr())
@@ -1400,9 +1474,74 @@ public sealed class DialogueBridge : IDisposable
                 return;
             }
 
-            if (_gameplayHub?.DialogueUi is { } ui && ui.ShowHudToast(title, body, 6.0f))
+            var dlg = new UObject(dialoguePtr);
+            if (!dlg.IsValid || (!_usingNativeDialogueUi && _buttonInjector.PcButtonPtr == 0))
             {
-                _logger.Info($"[Cerebrum][NpcCard] Displayed toast card for '{npc.DisplayName}'.");
+                return;
+            }
+
+            if (_gameplayHub?.Npc is not null && _gameplayHub.Npc.GetFromDialogue(dialoguePtr) is null)
+            {
+                return;
+            }
+
+            NpcProfile npc;
+            lock (_stateSync)
+            {
+                npc = _activeNpc;
+            }
+
+            NpcProfile liveNpc = _gameplayHub is not null
+                ? _gameplayHub.EnrichNpcProfile(npc, dialoguePtr)
+                : npc;
+            liveNpc = EnrichNpcWithDossier(liveNpc);
+
+            string title = CerebrumStrings.Get(lang, "NpcCardTitle");
+            string tier = string.IsNullOrWhiteSpace(liveNpc.RelationshipTier)
+                ? NpcDossierStore.ComputeRelationshipTier(liveNpc.Affection, 0)
+                : liveNpc.RelationshipTier;
+
+            var lines = new List<string>(6)
+            {
+                $"{liveNpc.DisplayName} ({liveNpc.RoleOrOccupation}) — {tier}",
+                $"Affection: {liveNpc.Affection} | Mood: {liveNpc.Mood}" + (liveNpc.Age.HasValue ? $" | Age: {liveNpc.Age.Value}" : string.Empty)
+            };
+
+            if (liveNpc.Skills is { Count: > 0 })
+            {
+                string skillsLabel = CerebrumStrings.Get(lang, "NpcCardSkills");
+                string skillsText = string.Join(", ", liveNpc.Skills.OrderByDescending(k => k.Value).Take(6).Select(k => $"{k.Key}:{k.Value}"));
+                lines.Add($"{skillsLabel}: {skillsText}");
+            }
+
+            if (!IsEphemeralNpcId(liveNpc.NpcId) && _isMemoryHealthyProvider())
+            {
+                IReadOnlyList<DialogueTurnRecord> recent = _memoryStore.GetRecentTurns(liveNpc.NpcId, 3);
+                if (recent.Count > 0)
+                {
+                    foreach (DialogueTurnRecord turn in recent)
+                    {
+                        string speaker = string.Equals(turn.SpeakerType, "Player", StringComparison.OrdinalIgnoreCase)
+                            ? CerebrumStrings.Get(lang, "InputPrefix").TrimEnd(':', ' ')
+                            : liveNpc.DisplayName;
+                        string snippet = turn.MessageText.Length > 60
+                            ? turn.MessageText[..57] + "..."
+                            : turn.MessageText;
+                        lines.Add($"{speaker}: {snippet}");
+                    }
+                }
+                else
+                {
+                    lines.Add(CerebrumStrings.Get(lang, "NpcCardNoHistory"));
+                }
+            }
+
+            string body = string.Join("\n", lines);
+            if (_overlay is not null)
+            {
+                _isNpcCardVisible = true;
+                _overlay.ShowOrUpdateToast("cerebrum_npc_card", $"{title}\n{body}", OverlayToastSeverity.Info, 12f);
+                _logger.Info($"[Cerebrum][NpcCard] Displayed overlay card for '{liveNpc.DisplayName}'.");
                 return;
             }
 
@@ -1442,7 +1581,8 @@ public sealed class DialogueBridge : IDisposable
     private void OnPushToTalkPressed(nint dialoguePtr)
     {
         CerebrumConfig cfg = _configSnapshotProvider();
-        if (_disposed || !cfg.EnableAiDialogue || !cfg.EnableStt || _micRecorder == null || _sttClient == null)
+        bool useGeminiLive = cfg.IsDirectGeminiLiveInputEnabled && !string.IsNullOrWhiteSpace(cfg.ResolveGeminiLiveApiKey());
+        if (_disposed || !cfg.EnableAiDialogue || _micRecorder == null || (!useGeminiLive && (!cfg.IsWhisperSttInputEnabled || _sttClient == null)))
         {
             return;
         }
@@ -1476,7 +1616,7 @@ public sealed class DialogueBridge : IDisposable
 
     private void OnPushToTalkReleased(nint dialoguePtr)
     {
-        if (_disposed || _micRecorder == null || _sttClient == null)
+        if (_disposed || _micRecorder == null)
         {
             return;
         }
@@ -1490,6 +1630,12 @@ public sealed class DialogueBridge : IDisposable
         }
 
         CerebrumConfig cfg = _configSnapshotProvider();
+        bool useGeminiLive = cfg.IsDirectGeminiLiveInputEnabled && !string.IsNullOrWhiteSpace(cfg.ResolveGeminiLiveApiKey());
+        if (!useGeminiLive && _sttClient == null)
+        {
+            return;
+        }
+
         if (wav == null || wav.Length <= 44)
         {
             _inputController.FlushDialogueText(dialoguePtr, CerebrumStrings.Get(cfg.Language, "NoVoiceRecorded"));
@@ -1498,6 +1644,7 @@ public sealed class DialogueBridge : IDisposable
 
         CancellationTokenSource sttCts;
         long saveGen = _saveGenerationProvider();
+        NpcProfile? activeNpc;
         lock (_stateSync)
         {
             if (_disposed)
@@ -1505,6 +1652,7 @@ public sealed class DialogueBridge : IDisposable
                 return;
             }
 
+            activeNpc = _activeNpc;
             try
             {
                 sttCts = CancellationTokenSource.CreateLinkedTokenSource(_sessionTokenProvider());
@@ -1518,6 +1666,12 @@ public sealed class DialogueBridge : IDisposable
             _activeSttCts = sttCts;
         }
 
+        if (useGeminiLive && activeNpc != null)
+        {
+            RunGeminiLiveVoiceTurn(dialoguePtr, activeNpc, wav, cfg, saveGen, sttCts);
+            return;
+        }
+
         _inputController.FlushDialogueText(dialoguePtr, CerebrumStrings.Get(cfg.Language, "RecognizingSpeech"));
 
         TrackBackgroundTask(async () =>
@@ -1525,7 +1679,7 @@ public sealed class DialogueBridge : IDisposable
             CancellationToken sttCt = sttCts.Token;
             try
             {
-                string? recognized = await _sttClient.TranscribeWavAsync(wav, cfg.Language, sttCt).ConfigureAwait(false);
+                string? recognized = await _sttClient!.TranscribeWavAsync(wav, cfg.Language, sttCt).ConfigureAwait(false);
                 if (sttCt.IsCancellationRequested || _disposed || dialoguePtr != GetActiveDialoguePtr() || saveGen != _saveGenerationProvider())
                 {
                     return;
@@ -1555,7 +1709,161 @@ public sealed class DialogueBridge : IDisposable
             catch (Exception ex)
             {
                 _logger.Warn($"[Cerebrum][STT] Transcription failed: {ex.Message}");
+                NotifyErrorToast(ex, cfg.Language, "STT");
                 if (!_disposed && !sttCt.IsCancellationRequested)
+                {
+                    _inputController.FlushDialogueText(dialoguePtr, CerebrumStrings.Get(cfg.Language, "SttServerError"));
+                }
+            }
+            finally
+            {
+                lock (_stateSync)
+                {
+                    if (ReferenceEquals(_activeSttCts, sttCts))
+                    {
+                        _activeSttCts = null;
+                    }
+                }
+
+                sttCts.Dispose();
+            }
+        });
+    }
+
+    private void RunGeminiLiveVoiceTurn(
+        nint dialoguePtr,
+        NpcProfile npc,
+        byte[] wav,
+        CerebrumConfig cfg,
+        long saveGen,
+        CancellationTokenSource sttCts)
+    {
+        _inputController.FlushDialogueText(dialoguePtr, CerebrumStrings.Get(cfg.Language, "RecognizingSpeech"));
+
+        TrackBackgroundTask(async () =>
+        {
+            CancellationToken ct = sttCts.Token;
+            try
+            {
+                (WorldContext world, ActiveGameplayContext? gameplayContext) =
+                    await CaptureContextOnGameThreadAsync(dialoguePtr, npc, _worldContextProvider(), cfg, ct).ConfigureAwait(false);
+                double inGameDay = GameDayCalculator.ComputeInGameDay(world);
+                ConversationSummary? summary = _memoryStore.GetSummary(npc.NpcId);
+                IReadOnlyList<NpcMemoryFact> memories = _memoryStore.GetMemories(npc.NpcId, limit: 12);
+                IReadOnlyList<DialogueTurnRecord> turns = _memoryStore.GetRecentTurns(npc.NpcId, cfg.SlidingWindowTurns);
+                IReadOnlyList<VillageRumor> rumors = _rumorService.GetRelevantRumors(npc.Settlement, inGameDay, limit: 3);
+
+                PromptPayload prompt = _promptBuilder.Build(
+                    npc,
+                    world,
+                    summary,
+                    memories,
+                    turns,
+                    playerMessage: "(voice input)",
+                    rumors: rumors,
+                    configOverride: cfg,
+                    gameplayContext: gameplayContext);
+
+                string systemPrompt = string.Join(
+                    "\n\n",
+                    prompt.Messages
+                        .Where(m => m.Role == ChatRole.System)
+                        .Select(m => m.Content));
+                string voiceName = GeminiLiveClient.MapVoiceForNpc(
+                    npc.NpcId,
+                    npc.DisplayName,
+                    npc.Gender,
+                    npc.Age,
+                    cfg.GeminiLiveVoiceMale,
+                    cfg.GeminiLiveVoiceFemale);
+
+                _logger.Info($"[Cerebrum][GeminiLive] Sending voice turn ({wav.Length} bytes) for npc='{npc.NpcId}' model='{cfg.GeminiLiveModel}' voice='{voiceName}'.");
+                GeminiLiveTurnResult result = await _geminiLiveClient
+                    .SendAudioTurnAsync(wav, systemPrompt, voiceName, cfg, ct)
+                    .ConfigureAwait(false);
+
+                if (ct.IsCancellationRequested || _disposed || dialoguePtr != GetActiveDialoguePtr() || saveGen != _saveGenerationProvider())
+                {
+                    return;
+                }
+
+                string rawOutput = result.OutputTranscript?.Trim() ?? string.Empty;
+                ParsedAssistantReply parsed = ToolCallParser.Parse(rawOutput);
+                string cleaned = DialoguePromptBuilder.StripMemoryRecallMarkers(parsed.VisibleText);
+                string visibleText = DialoguePromptBuilder.ExtractAsideRemark(cleaned, out _, out _);
+                string spokenText = string.IsNullOrWhiteSpace(visibleText)
+                    ? cfg.GetFallbackReply()
+                    : visibleText.Trim();
+
+                _inputController.FlushDialogueText(dialoguePtr, spokenText);
+
+                if (result.OutputWavBytes is { Length: > 44 } outWav)
+                {
+                    if (_spatialVoice is { IsAvailable: true } && npc.ActorPtr != 0)
+                    {
+                        _spatialVoice.PlayWavForNpc(npc.ActorPtr, outWav, externalCt: ct);
+                    }
+                    else
+                    {
+                        _audioPlayback?.PlayWav(outWav);
+                    }
+                }
+
+                if (parsed.ToolCalls.Count > 0)
+                {
+                    foreach (ToolCallRequest tc in parsed.ToolCalls)
+                    {
+                        if (tc.RequiresConfirmation)
+                        {
+                            continue;
+                        }
+
+                        ToolExecutionResult execRes = await _actionExecutor.ExecuteAsync(
+                            dialoguePtr,
+                            npc,
+                            tc,
+                            UpdateActiveNpcPlayerName,
+                            UpdateActiveNpcIntProperty).ConfigureAwait(false);
+                        _logger.Info($"[Cerebrum][GeminiLive][Tool] Executed '{tc.Name}': success={execRes.Success}, msg='{execRes.Message}'.");
+                    }
+                }
+
+                if (_isMemoryHealthyProvider())
+                {
+                    string playerText = string.IsNullOrWhiteSpace(result.InputTranscript) ? "(voice message)" : result.InputTranscript.Trim();
+                    _memoryStore.AppendTurn(npc.NpcId, "Player", playerText, inGameDay, npc.Settlement, CoopHooks?.LocalPlayerGuid, CoopHooks?.LocalPlayerDisplayName);
+                    _memoryStore.AppendTurn(npc.NpcId, "Npc", spokenText, inGameDay, npc.Settlement);
+                    _campaignLedger?.RecordSpokenDay(npc.NpcId, inGameDay);
+                    if (_dossierStore.IsInitialized && CoopHooks?.LocalPlayerGuid is { Length: > 0 } pGuid)
+                    {
+                        _dossierStore.RecordKnownPlayer(npc.NpcId, pGuid, CoopHooks.LocalPlayerDisplayName ?? "Player", npc.KnowsPlayerName);
+                    }
+                    CoopHooks?.OnDialogueMemoryWritten(npc.NpcId);
+                    _summarizer.TriggerBackgroundSummarization(
+                        npc.NpcId,
+                        npc.DisplayName,
+                        inGameDay,
+                        settlement: npc.Settlement,
+                        cancellationToken: ct,
+                        isSessionStillValid: () =>
+                            !_disposed &&
+                            !ct.IsCancellationRequested &&
+                            saveGen == _saveGenerationProvider(),
+                        playerGuid: CoopHooks?.LocalPlayerGuid,
+                        playerName: CoopHooks?.LocalPlayerDisplayName);
+                }
+
+                _logger.Info($"[Cerebrum][GeminiLive] Voice turn complete (inLen={result.InputTranscript?.Length ?? 0}, outLen={spokenText.Length}, wavBytes={result.OutputWavBytes?.Length ?? 0}).");
+            }
+            catch (OperationCanceledException)
+            {
+                _logger.Debug("[Cerebrum][GeminiLive] Voice turn cancelled.");
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn($"[Cerebrum][GeminiLive] Voice turn failed: {ex.Message}");
+                NotifyErrorToast(ex, cfg.Language, "Gemini Live");
+                if (!_disposed && !ct.IsCancellationRequested)
                 {
                     _inputController.FlushDialogueText(dialoguePtr, CerebrumStrings.Get(cfg.Language, "SttServerError"));
                 }
@@ -1578,7 +1886,9 @@ public sealed class DialogueBridge : IDisposable
     private void TriggerNpcTtsAsync(nint dialoguePtr, NpcProfile npc, string spokenText)
     {
         CerebrumConfig cfg = _configSnapshotProvider();
-        if (_disposed || !cfg.EnableTts || _ttsClient == null || _audioPlayback == null || string.IsNullOrWhiteSpace(spokenText))
+        bool useGeminiVoice = cfg.IsGeminiLiveVoiceOutputEnabled && !string.IsNullOrWhiteSpace(cfg.ResolveGeminiLiveApiKey());
+        bool useHttpTts = cfg.IsHttpTtsOutputEnabled && _ttsClient != null;
+        if (_disposed || (!useGeminiVoice && !useHttpTts) || _audioPlayback == null || string.IsNullOrWhiteSpace(spokenText))
         {
             return;
         }
@@ -1612,7 +1922,33 @@ public sealed class DialogueBridge : IDisposable
             CancellationToken ttsCt = ttsCts.Token;
             try
             {
-                byte[]? wav = await _ttsClient.SynthesizeWavAsync(spokenText, voice, ttsCt).ConfigureAwait(false);
+                byte[]? wav;
+                string voiceLabel;
+                if (useGeminiVoice)
+                {
+                    string geminiVoice = GeminiLiveClient.MapVoiceForNpc(
+                        npc.NpcId,
+                        npc.DisplayName,
+                        npc.Gender,
+                        npc.Age,
+                        cfg.GeminiLiveVoiceMale,
+                        cfg.GeminiLiveVoiceFemale);
+                    bool ru = CerebrumStrings.IsRussian(cfg.Language);
+                    string ttsInstr = ru
+                        ? $"Озвучь ТОЛЬКО следующую реплику персонажа {npc.DisplayName} естественным голосом, без комментариев."
+                        : $"Speak ONLY the following line as {npc.DisplayName} naturally, with no extra commentary.";
+                    GeminiLiveTurnResult liveRes = await _geminiLiveClient
+                        .SendTextTurnAsync(spokenText, ttsInstr, geminiVoice, cfg, ttsCt)
+                        .ConfigureAwait(false);
+                    wav = liveRes.OutputWavBytes;
+                    voiceLabel = $"gemini:{geminiVoice}";
+                }
+                else
+                {
+                    wav = await _ttsClient!.SynthesizeWavAsync(spokenText, voice, ttsCt).ConfigureAwait(false);
+                    voiceLabel = $"{voice.VoiceId} ({voice.Category}, speed={voice.Speed:F2})";
+                }
+
                 if (ttsCt.IsCancellationRequested || _disposed || dialoguePtr != GetActiveDialoguePtr() || saveGen != _saveGenerationProvider())
                 {
                     return;
@@ -1620,10 +1956,11 @@ public sealed class DialogueBridge : IDisposable
 
                 if (wav != null && wav.Length >= 44)
                 {
-                    bool played = _audioPlayback.PlayWav(wav);
+                    bool played = (_spatialVoice is { IsAvailable: true } && npc.ActorPtr != 0)
+                        ? _spatialVoice.PlayWavForNpc(npc.ActorPtr, wav, externalCt: ttsCt)
+                        : _audioPlayback.PlayWav(wav);
                     _logger.Info(
-                        $"[Cerebrum][TTS] Played voice='{voice.VoiceId}' ({voice.Category}, speed={voice.Speed:F2}), " +
-                        $"bytes={wav.Length}, ok={played}.");
+                        $"[Cerebrum][TTS] Played voice='{voiceLabel}', bytes={wav.Length}, ok={played}.");
                 }
             }
             catch (OperationCanceledException)
@@ -1633,6 +1970,7 @@ public sealed class DialogueBridge : IDisposable
             catch (Exception ex)
             {
                 _logger.Warn($"[Cerebrum][TTS] Synthesis failed: {ex.Message}");
+                NotifyErrorToast(ex, cfg.Language, "TTS");
             }
             finally
             {
@@ -1647,6 +1985,27 @@ public sealed class DialogueBridge : IDisposable
                 ttsCts.Dispose();
             }
         });
+    }
+
+    private void NotifyErrorToast(Exception ex, string? language, string? providerName)
+    {
+        if (_overlay is null || _disposed)
+        {
+            return;
+        }
+
+        try
+        {
+            ClassifiedLlmError classified = LlmErrorClassifier.Classify(ex, language, providerName);
+            OverlayToastSeverity severity = classified.Severity >= 2
+                ? OverlayToastSeverity.Error
+                : OverlayToastSeverity.Warning;
+            _overlay.ShowToast(classified.UserMessage, severity, 8f);
+        }
+        catch (Exception toastEx)
+        {
+            _logger.Warn($"[Cerebrum] Failed to show error toast: {toastEx.Message}");
+        }
     }
 
     private void UpdateActiveNpcPlayerName(string knownName)

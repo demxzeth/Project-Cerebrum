@@ -29,7 +29,14 @@ public interface IMemoryStore : IDisposable
 {
     void Initialize(string databasePath, string campaignId, string? playerName = null);
 
-    void AppendTurn(string npcId, string speakerType, string messageText, double inGameDay, string? locationId = null);
+    void AppendTurn(
+        string npcId,
+        string speakerType,
+        string messageText,
+        double inGameDay,
+        string? locationId = null,
+        string? speakerPlayerGuid = null,
+        string? speakerPlayerName = null);
 
     IReadOnlyList<DialogueTurnRecord> GetRecentTurns(string npcId, int limit);
 
@@ -44,7 +51,9 @@ public interface IMemoryStore : IDisposable
         string factKey,
         string factDescription,
         int importance,
-        double recordedDay);
+        double recordedDay,
+        string? playerGuid = null,
+        string? playerName = null);
 
     IReadOnlyList<NpcMemoryFact> GetMemories(string npcId, int limit = 16);
 

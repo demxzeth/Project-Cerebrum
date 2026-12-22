@@ -128,7 +128,9 @@ public sealed class MemorySummarizer : IDisposable
         double currentInGameDay,
         CancellationToken cancellationToken = default,
         string? settlement = null,
-        Func<bool>? isSessionStillValid = null)
+        Func<bool>? isSessionStillValid = null,
+        string? playerGuid = null,
+        string? playerName = null)
     {
         if (IsDisposed || JsonFileStorage.IsEphemeralNpc(npcId) || _inFlightNpcs.ContainsKey(npcId))
         {
@@ -148,7 +150,9 @@ public sealed class MemorySummarizer : IDisposable
                 currentInGameDay,
                 cancellationToken,
                 settlement,
-                isSessionStillValid),
+                isSessionStillValid,
+                playerGuid,
+                playerName),
             CancellationToken.None);
 
         _backgroundTasks[taskId] = task;
@@ -175,7 +179,9 @@ public sealed class MemorySummarizer : IDisposable
         double currentInGameDay,
         CancellationToken cancellationToken = default,
         string? settlement = null,
-        Func<bool>? isSessionStillValid = null)
+        Func<bool>? isSessionStillValid = null,
+        string? playerGuid = null,
+        string? playerName = null)
     {
         if (IsDisposed || JsonFileStorage.IsEphemeralNpc(npcId))
         {
@@ -271,7 +277,7 @@ public sealed class MemorySummarizer : IDisposable
 
             if (ExtractMemoryFacts && parsed.Facts.Count > 0 && CanPersist(effectiveToken, isSessionStillValid))
             {
-                PersistExtractedFacts(npcId, parsed.Facts, currentInGameDay, effectiveToken, isSessionStillValid);
+                PersistExtractedFacts(npcId, parsed.Facts, currentInGameDay, effectiveToken, isSessionStillValid, playerGuid, playerName);
             }
 
             if (parsed.Rumor is not null && CanPersist(effectiveToken, isSessionStillValid))
@@ -427,7 +433,9 @@ public sealed class MemorySummarizer : IDisposable
         IReadOnlyList<ExtractedFact> extractedFacts,
         double currentInGameDay,
         CancellationToken cancellationToken,
-        Func<bool>? isSessionStillValid)
+        Func<bool>? isSessionStillValid,
+        string? playerGuid = null,
+        string? playerName = null)
     {
         IReadOnlyList<NpcMemoryFact> existingMemories = _memoryStore.GetMemories(npcId, limit: 64);
         var existingKeys = new HashSet<string>(
@@ -452,7 +460,9 @@ public sealed class MemorySummarizer : IDisposable
                 fact.FactKey,
                 fact.FactDescription,
                 fact.Importance,
-                currentInGameDay);
+                currentInGameDay,
+                playerGuid,
+                playerName);
 
             existingKeys.Add(fact.FactKey);
             addedCount++;

@@ -32,6 +32,7 @@ public sealed class LonghouseGameplayHub
     public IWorldSpeechBubbleService? WorldSpeechBubble { get; }
     public IWorldEnvironmentService? WorldEnvironment { get; }
     public ICrimeService? Crime { get; }
+    public IGameChatService? GameChat { get; }
 
     public LonghouseGameplayHub(IServiceProvider services, ILogger logger)
     {
@@ -53,6 +54,7 @@ public sealed class LonghouseGameplayHub
         WorldSpeechBubble = services.GetService(typeof(IWorldSpeechBubbleService)) as IWorldSpeechBubbleService;
         WorldEnvironment = services.GetService(typeof(IWorldEnvironmentService)) as IWorldEnvironmentService;
         Crime = services.GetService(typeof(ICrimeService)) as ICrimeService;
+        GameChat = services.GetService(typeof(IGameChatService)) as IGameChatService;
 
         try
         {
@@ -60,7 +62,7 @@ public sealed class LonghouseGameplayHub
             logger.Info(
                 $"[Cerebrum][Longhouse.Game] Wired domain services: Player={Player != null}, Inventory={Inventory != null}, NpcInventory={NpcInventory != null}, " +
                 $"Npc={Npc != null}, Nav={NpcNavigation != null}, Combat={NpcCombatSupport != null}, Anim={NpcAnimation != null}, " +
-                $"Village={Village != null}, Bubble={WorldSpeechBubble != null}, Env={WorldEnvironment != null}, CatalogItems={refreshed}.");
+                $"Village={Village != null}, Bubble={WorldSpeechBubble != null}, Env={WorldEnvironment != null}, Chat={GameChat != null}, CatalogItems={refreshed}.");
         }
         catch (Exception ex)
         {
@@ -80,7 +82,7 @@ public sealed class LonghouseGameplayHub
                 : current.TimeOfDay;
 
             string? weatherLabel = weather is not null
-                ? $"{weather.Kind} ({weather.TemperatureCelsius:0.#}°C)"
+                ? FormatLocalizedWeather(weather, current.Weather)
                 : current.Weather;
 
             return current with
@@ -97,6 +99,22 @@ public sealed class LonghouseGameplayHub
         {
             return current;
         }
+    }
+
+    private static string FormatLocalizedWeather(WeatherSnapshot weather, string? fallback)
+    {
+        string kindLabel = weather.Kind switch
+        {
+            WeatherKind.Clear => "Ясно / Clear",
+            WeatherKind.Cloudy => "Облачно / Cloudy",
+            WeatherKind.Overcast => "Пасмурно / Overcast",
+            WeatherKind.Fog => "Туман / Fog",
+            WeatherKind.Rain => "Дождь / Rain",
+            WeatherKind.Storm => "Гроза / Storm",
+            WeatherKind.Snow => "Снег / Snow",
+            _ => string.IsNullOrWhiteSpace(fallback) ? weather.Kind.ToString() : fallback
+        };
+        return $"{kindLabel} ({weather.TemperatureCelsius:0.#}°C)";
     }
 
     public NpcProfile EnrichNpcProfile(NpcProfile extracted, nint dialoguePtr)
@@ -131,7 +149,8 @@ public sealed class LonghouseGameplayHub
                 : extracted.Settlement;
 
             if (string.IsNullOrWhiteSpace(effectiveVillage) ||
-                string.Equals(effectiveVillage, "Valley", StringComparison.OrdinalIgnoreCase))
+                string.Equals(effectiveVillage, "Valley", StringComparison.OrdinalIgnoreCase) ||
+                (!snap.IsPlayerVillager && string.Equals(effectiveVillage, "Player Village", StringComparison.OrdinalIgnoreCase)))
             {
                 string? nearestSettlement = WorldEnvironment?.ResolveNearestSettlement(snap.Location)
                     ?? WorldEnvironment?.GetCurrentPlayerSettlement();
@@ -177,6 +196,47 @@ public sealed class LonghouseGameplayHub
                 : extracted.ChildrenNames;
             IReadOnlyDictionary<string, int>? skills = ExtractNpcSkills(snap) ?? extracted.Skills;
 
+            bool isSameVillageAsPlayer = false;
+            string? playerNameFromService = null;
+            string? playerVillageName = null;
+            try
+            {
+                playerVillageName = Village?.GetPlayerVillageOverview()?.VillageName;
+                if (!string.IsNullOrWhiteSpace(playerVillageName) &&
+                    !string.IsNullOrWhiteSpace(effectiveVillage) &&
+                    string.Equals(effectiveVillage.Trim(), playerVillageName.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    isSameVillageAsPlayer = true;
+                }
+
+                playerNameFromService = Player?.GetSnapshot()?.Name;
+            }
+            catch
+            {
+                // Ignore transient service query failures.
+            }
+
+            if (snap.IsPlayerVillager && string.IsNullOrWhiteSpace(effectiveVillage))
+            {
+                effectiveVillage = !string.IsNullOrWhiteSpace(playerVillageName)
+                    ? playerVillageName.Trim()
+                    : "Player Village";
+            }
+
+            bool knowsPlayerName = extracted.KnowsPlayerName || snap.IsPlayerVillager || isSameVillageAsPlayer;
+            string? cleanExistingName = !string.IsNullOrWhiteSpace(extracted.KnownPlayerName) && !IsRawUeActorName(extracted.KnownPlayerName)
+                ? extracted.KnownPlayerName.Trim()
+                : null;
+            string? cleanServiceName = !string.IsNullOrWhiteSpace(playerNameFromService) && !IsRawUeActorName(playerNameFromService)
+                ? playerNameFromService.Trim()
+                : null;
+            string? knownPlayerName = cleanExistingName ?? (knowsPlayerName ? cleanServiceName : null);
+
+            bool isPregnant = snap.IsPregnant || extracted.IsPregnant;
+            string? pregnantFamilyMemberName = snap.IsPartnerPregnant
+                ? (!string.IsNullOrWhiteSpace(snap.PregnantRelativeName) ? snap.PregnantRelativeName : partnerName)
+                : (snap.PregnantRelativeName ?? extracted.PregnantFamilyMemberName);
+
             return extracted with
             {
                 NpcId = effectiveId,
@@ -190,6 +250,8 @@ public sealed class LonghouseGameplayHub
                 PersonalityHint = extracted.PersonalityHint is not null && extracted.PersonalityHint.Contains("Snob", StringComparison.OrdinalIgnoreCase)
                     ? null
                     : extracted.PersonalityHint,
+                KnowsPlayerName = knowsPlayerName,
+                KnownPlayerName = knownPlayerName,
                 ActorPtr = snap.ActorPtr,
                 IsPlayerVillager = snap.IsPlayerVillager,
                 IsSpouse = isSpouse || extracted.IsSpouse,
@@ -198,7 +260,9 @@ public sealed class LonghouseGameplayHub
                 ChildrenNames = childrenNames,
                 Skills = skills,
                 IsMerchant = isMerchant || extracted.IsMerchant,
-                IsRoyalHerald = isRoyalHerald || extracted.IsRoyalHerald
+                IsRoyalHerald = isRoyalHerald || extracted.IsRoyalHerald,
+                IsPregnant = isPregnant,
+                PregnantFamilyMemberName = pregnantFamilyMemberName
             };
         }
         catch
@@ -370,7 +434,7 @@ public sealed class LonghouseGameplayHub
         swStep.Restart();
         VillageConditionContext? villageCtx = useEnvironmentCache
             ? cachedVillage
-            : (npc.IsPlayerVillager ? CaptureVillageConditions(npc) : null);
+            : CaptureVillageConditions(npc);
         long villageMs = swStep.ElapsedMilliseconds;
 
         swStep.Restart();
@@ -436,6 +500,37 @@ public sealed class LonghouseGameplayHub
 
         (int carriedCount, float carriedKg) = ledger.GetCarriedSummary(npc.NpcId);
 
+        string? activeVillageTaskSummary = null;
+        string? villageTaskOpportunitySummary = null;
+        try
+        {
+            IReadOnlyList<VillageTaskRecord> activeTasks = ledger.GetActiveVillageTasks();
+            VillageTaskRecord? relevantTask = activeTasks.FirstOrDefault(
+                t => string.Equals(t.GiverNpcId, npc.NpcId, StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(t.RecipientNpcId, npc.NpcId, StringComparison.OrdinalIgnoreCase));
+            if (relevantTask is not null)
+            {
+                activeVillageTaskSummary =
+                    $"Task '{relevantTask.TaskId}': deliver {relevantTask.ResourceName} x{relevantTask.RequiredCount} to {relevantTask.RecipientName} ({relevantTask.RecipientRole}) for {relevantTask.GiverName} by day {relevantTask.DeadlineDay:0.#} (NO gold reward; improves village mood & relations).";
+            }
+            else if (villageCtx is not null && !string.IsNullOrWhiteSpace(villageCtx.MissingSummary))
+            {
+                string? inferredResource = VillageTaskService.InferResourceFromDeficit(villageCtx.MissingSummary);
+                if (!string.IsNullOrWhiteSpace(inferredResource))
+                {
+                    string recipientName = listenerCtx?.DisplayName ?? npc.DisplayName;
+                    string recipientRole = listenerCtx?.Role ?? npc.RoleOrOccupation;
+                    string recipientId = listenerCtx?.NpcId ?? npc.NpcId;
+                    villageTaskOpportunitySummary =
+                        $"Village deficit: {villageCtx.MissingSummary}. Suggested aid task (accept_village_task): deliver {inferredResource} to {recipientName} (id='{recipientId}', role='{recipientRole}'). No gold reward; raises relations & mood via rumor.";
+                }
+            }
+        }
+        catch
+        {
+            // Optional village task context.
+        }
+
         return new ActiveGameplayContext(
             Player: playerCtx,
             Village: villageCtx,
@@ -448,7 +543,9 @@ public sealed class LonghouseGameplayHub
             CarriedItemsCount: carriedCount,
             CarriedWeightKg: carriedKg,
             NpcPossessionsSummary: possessionsSummary,
-            NearbyNpcsSummary: nearbySummary);
+            NearbyNpcsSummary: nearbySummary,
+            ActiveVillageTaskSummary: activeVillageTaskSummary,
+            VillageTaskOpportunitySummary: villageTaskOpportunitySummary);
     }
 
     private string? CaptureNpcPossessionsSummary(NpcProfile npc, NpcDossierStore? dossierStore)
@@ -542,9 +639,9 @@ public sealed class LonghouseGameplayHub
             }
 
             var alerts = new List<string>();
-            if (overview.TaxOwedCoins > 0)
+            if (overview.TaxDebtCoins > 0)
             {
-                alerts.Add($"Unpaid taxes: {overview.TaxOwedCoins} coins");
+                alerts.Add($"Unpaid tax debt: {overview.TaxDebtCoins} coins");
             }
 
             foreach (VillageBuildingInfo b in overview.Buildings)
@@ -555,13 +652,46 @@ public sealed class LonghouseGameplayHub
                 }
             }
 
+            bool hasRealVillageName =
+                !string.IsNullOrWhiteSpace(overview.VillageName) &&
+                !string.Equals(overview.VillageName.Trim(), "Player Village", StringComparison.OrdinalIgnoreCase);
+            bool matchesVillageName =
+                hasRealVillageName &&
+                !string.IsNullOrWhiteSpace(npc.Settlement) &&
+                string.Equals(overview.VillageName.Trim(), npc.Settlement.Trim(), StringComparison.OrdinalIgnoreCase);
+            bool effectiveIsPlayerVillager = npc.IsPlayerVillager || matchesVillageName;
+
+            string? missingSummary = overview.MissingSummary is { Count: > 0 }
+                ? string.Join("; ", overview.MissingSummary.Take(8))
+                : null;
+
+            _logger.Info(
+                $"[Cerebrum][Village] Village snapshot: name='{overview.VillageName}', pop={overview.PopulationCount}, " +
+                $"buildings={overview.BuildingCount}/{overview.MaxBuildings}, workers={overview.TotalWorkers}/{overview.MaxWorkers}, " +
+                $"food={overview.FoodStock:0.#}/{overview.FoodDemandPerDay:0.#}, water={overview.WaterStock:0.#}/{overview.WaterDemandPerDay:0.#}, " +
+                $"wood={overview.WoodStock:0.#}/{overview.WoodDemandPerDay:0.#}, tax={overview.TaxOwedCoins}, debt={overview.TaxDebtCoins}, " +
+                $"stage='{overview.DevelopmentStage}', isPlayerVillager={effectiveIsPlayerVillager}, alerts={alerts.Count}, missing='{missingSummary ?? "none"}'.");
+
             return new VillageConditionContext(
                 VillageName: overview.VillageName,
                 PopulationCount: overview.PopulationCount,
                 DynastyReputation: (int)MathF.Round(overview.DynastyReputation),
                 TaxOwedCoins: overview.TaxOwedCoins,
-                IsPlayerVillager: npc.IsPlayerVillager,
-                Alerts: alerts.Take(4).ToArray());
+                IsPlayerVillager: effectiveIsPlayerVillager,
+                Alerts: alerts.Take(4).ToArray(),
+                FoodStock: overview.FoodStock,
+                FoodDemandPerDay: overview.FoodDemandPerDay,
+                WaterStock: overview.WaterStock,
+                WaterDemandPerDay: overview.WaterDemandPerDay,
+                WoodStock: overview.WoodStock,
+                WoodDemandPerDay: overview.WoodDemandPerDay,
+                TotalWorkers: overview.TotalWorkers,
+                MaxWorkers: overview.MaxWorkers,
+                BuildingCount: overview.BuildingCount,
+                MaxBuildings: overview.MaxBuildings,
+                DevelopmentStage: overview.DevelopmentStage,
+                MissingSummary: missingSummary,
+                TaxDebtCoins: overview.TaxDebtCoins);
         }
         catch
         {
@@ -646,6 +776,7 @@ public sealed class LonghouseGameplayHub
         string trimmed = name.Trim();
         return trimmed.StartsWith("BP_", StringComparison.OrdinalIgnoreCase) ||
                trimmed.StartsWith("Default__", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.StartsWith("SK_", StringComparison.OrdinalIgnoreCase) ||
                trimmed.Contains("_C_", StringComparison.OrdinalIgnoreCase);
     }
 }

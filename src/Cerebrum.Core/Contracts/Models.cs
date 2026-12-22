@@ -25,6 +25,28 @@ public sealed record LlmCompletionResult(
     bool UsedFallback = false,
     IReadOnlyList<LlmToolCallPayload>? NativeToolCalls = null);
 
+public sealed record NpcRelationshipProfile(
+    string TargetNpcId,
+    string TargetDisplayName,
+    int Score,
+    string StatusTag = "neutral",
+    string? LastReason = null,
+    double UpdatedDay = 0);
+
+public sealed record VillageTaskRecord(
+    string TaskId,
+    string GiverNpcId,
+    string GiverName,
+    string RecipientNpcId,
+    string RecipientName,
+    string RecipientRole,
+    string ResourceName,
+    int RequiredCount,
+    double CreatedDay,
+    double DeadlineDay,
+    bool Completed,
+    long RumorId = 0);
+
 public sealed record NpcProfile(
     string NpcId,
     string DisplayName,
@@ -48,7 +70,22 @@ public sealed record NpcProfile(
     IReadOnlyDictionary<string, int>? Skills = null,
     bool IsMerchant = false,
     bool IsRoyalHerald = false,
-    string? RelationshipTier = null);
+    string? RelationshipTier = null,
+    IReadOnlyList<KnownPlayerProfile>? KnownPlayers = null,
+    string? CurrentPlayerGuid = null,
+    string? CurrentPlayerDisplayName = null,
+    int PlayerRelation = 0,
+    IReadOnlyList<NpcRelationshipProfile>? NpcRelationships = null,
+    bool IsPregnant = false,
+    string? PregnantFamilyMemberName = null);
+
+/// <summary>
+/// A co-op visitor known to this NPC (one entry per player installation GUID).
+/// </summary>
+public sealed record KnownPlayerProfile(
+    string Guid,
+    string DisplayName,
+    bool KnowsName = false);
 
 public sealed record WorldContext(
     string SaveSlotId,
@@ -67,7 +104,9 @@ public sealed record DialogueTurnRecord(
     string MessageText,
     double InGameDay,
     string? LocationId,
-    DateTimeOffset CreatedAtUtc);
+    DateTimeOffset CreatedAtUtc,
+    string? SpeakerPlayerGuid = null,
+    string? SpeakerPlayerName = null);
 
 public sealed record NpcMemoryFact(
     long Id,
@@ -77,7 +116,9 @@ public sealed record NpcMemoryFact(
     string FactDescription,
     int Importance,
     double RecordedDay,
-    double? DiscussedDay);
+    double? DiscussedDay,
+    string? PlayerGuid = null,
+    string? PlayerName = null);
 
 public sealed record ConversationSummary(
     string NpcId,
@@ -125,7 +166,20 @@ public sealed record VillageConditionContext(
     int DynastyReputation,
     int TaxOwedCoins,
     bool IsPlayerVillager,
-    IReadOnlyList<string> Alerts);
+    IReadOnlyList<string> Alerts,
+    float FoodStock = 0f,
+    float FoodDemandPerDay = 0f,
+    float WaterStock = 0f,
+    float WaterDemandPerDay = 0f,
+    float WoodStock = 0f,
+    float WoodDemandPerDay = 0f,
+    int TotalWorkers = 0,
+    int MaxWorkers = 0,
+    int BuildingCount = 0,
+    int MaxBuildings = 0,
+    string? DevelopmentStage = null,
+    string? MissingSummary = null,
+    int TaxDebtCoins = 0);
 
 public sealed record NearbyListenerContext(
     string NpcId,
@@ -145,4 +199,6 @@ public sealed record ActiveGameplayContext(
     int CarriedItemsCount = 0,
     float CarriedWeightKg = 0f,
     string? NpcPossessionsSummary = null,
-    string? NearbyNpcsSummary = null);
+    string? NearbyNpcsSummary = null,
+    string? ActiveVillageTaskSummary = null,
+    string? VillageTaskOpportunitySummary = null);

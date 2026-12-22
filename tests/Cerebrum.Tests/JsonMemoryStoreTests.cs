@@ -270,7 +270,7 @@ public sealed class JsonMemoryStoreTests : IDisposable
         var expectedSavesRoot = Path.GetFullPath(Path.Combine(_tempDir, MemoryPathResolver.SavesDirectoryName));
 
         Assert.StartsWith(expectedSavesRoot, dbPath, StringComparison.OrdinalIgnoreCase);
-        Assert.EndsWith(Path.Combine("evil_slot", MemoryPathResolver.CampaignFileName), dbPath, StringComparison.OrdinalIgnoreCase);
+        Assert.EndsWith(Path.Combine("save_evil_slot", MemoryPathResolver.CampaignFileName), dbPath, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
