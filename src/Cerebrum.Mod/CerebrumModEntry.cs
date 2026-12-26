@@ -34,8 +34,24 @@ public sealed class CerebrumModEntry : ModBase
 
     private static readonly IReadOnlyList<string> LanguageDropdownOptions =
     [
+        "en",
         "ru",
-        "en"
+        "de",
+        "fr",
+        "es",
+        "pl",
+        "pt-br",
+        "it",
+        "cs",
+        "uk",
+        "tr",
+        "hu",
+        "nl",
+        "sv",
+        "ja",
+        "ko",
+        "zh-cn",
+        "zh-tw"
     ];
 
     private readonly object _worldSync = new();
@@ -703,7 +719,15 @@ public sealed class CerebrumModEntry : ModBase
             isPassword: true);
         settings.SetSettingMetadata(Context.Manifest.Id, "ApiKey", catCore, string.Empty);
 
-        int defaultLangIndex = CerebrumStrings.IsRussian(lang) ? 0 : 1;
+        int defaultLangIndex = 0;
+        for (int i = 0; i < LanguageDropdownOptions.Count; i++)
+        {
+            if (string.Equals(LanguageDropdownOptions[i], lang, StringComparison.OrdinalIgnoreCase))
+            {
+                defaultLangIndex = i;
+                break;
+            }
+        }
         settings.RegisterDropdown(
             Context.Manifest.Id,
             "Language",
@@ -713,13 +737,26 @@ public sealed class CerebrumModEntry : ModBase
             (newIndex, selectedLang) =>
             {
                 string normalized = selectedLang.Trim().ToLowerInvariant();
-                UpdateConfigAndSave(cfg => cfg.Language = normalized);
+                UpdateConfigAndSave(cfg =>
+                {
+                    cfg.Language = normalized;
+                    if (CerebrumConfig.AreDefaultFallbackReplies(cfg.FallbackReplies))
+                    {
+                        cfg.FallbackReplies = CerebrumConfig.CreateDefaultFallbackReplies(normalized);
+                    }
+                });
                 if (_inputController != null)
                 {
                     _inputController.Language = normalized;
                 }
 
-                Log.Info($"[Cerebrum] MCM Language = '{normalized}'");
+                _chatterGenerator?.Reset();
+                string langName = DialoguePromptBuilder.ResolveLanguageDisplayName(normalized);
+                string toastMsg = CerebrumStrings.IsRussian(normalized)
+                    ? $"Язык диалогов NPC: {langName}. Меню MCM обновится после перезапуска игры."
+                    : $"NPC dialogue language: {langName}. Restart game to refresh MCM menu labels.";
+                _overlayNotifications?.ShowToast(toastMsg, OverlayToastSeverity.Info, 4.5f);
+                Log.Info($"[Cerebrum] MCM Language = '{normalized}' ({langName})");
             });
         settings.SetSettingMetadata(Context.Manifest.Id, "Language", catCore, string.Empty);
 

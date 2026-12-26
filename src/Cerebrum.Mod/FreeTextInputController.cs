@@ -45,7 +45,7 @@ public sealed class FreeTextInputController : IDisposable, ITextInputSessionHand
     private volatile bool _isPushToTalkHeld;
     private bool _wasToggleDown;
     private bool _wasF4Down;
-    private volatile string _language = "ru";
+    private volatile string _language = "en";
     private nint _activeDialoguePtr;
     private long _lastStreamUiUpdateTicks;
 
@@ -58,7 +58,7 @@ public sealed class FreeTextInputController : IDisposable, ITextInputSessionHand
     public string Language
     {
         get => _language;
-        set => _language = string.IsNullOrWhiteSpace(value) ? "ru" : value.Trim();
+        set => _language = string.IsNullOrWhiteSpace(value) ? "en" : value.Trim();
     }
 
     public int ToggleHotkeyVk

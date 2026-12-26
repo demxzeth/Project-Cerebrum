@@ -106,13 +106,13 @@ public sealed class LonghouseGameplayHub
         bool isDaytime = dt is null || (dt.Hour >= 6 && dt.Hour < 20);
         string kindLabel = weather.Kind switch
         {
-            WeatherKind.Clear => isDaytime ? "Солнечно / Sunny" : "Ясно / Clear",
-            WeatherKind.Cloudy => "Облачно / Cloudy",
-            WeatherKind.Overcast => "Пасмурно / Overcast",
-            WeatherKind.Fog => "Туман / Fog",
-            WeatherKind.Rain => "Дождь / Rain",
-            WeatherKind.Storm => "Гроза / Storm",
-            WeatherKind.Snow => "Снег / Snow",
+            WeatherKind.Clear => isDaytime ? "Sunny" : "Clear",
+            WeatherKind.Cloudy => "Cloudy",
+            WeatherKind.Overcast => "Overcast",
+            WeatherKind.Fog => "Fog",
+            WeatherKind.Rain => "Rain",
+            WeatherKind.Storm => "Storm",
+            WeatherKind.Snow => "Snow",
             _ => string.IsNullOrWhiteSpace(fallback) ? weather.Kind.ToString() : fallback
         };
         return $"{kindLabel} ({weather.TemperatureCelsius:0.#}°C)";

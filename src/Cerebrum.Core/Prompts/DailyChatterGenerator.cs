@@ -198,10 +198,9 @@ public sealed partial class DailyChatterGenerator : IDisposable
         IReadOnlyList<VillageRumor>? rumors)
     {
         var cfg = _configSnapshotProvider();
-        var language = string.IsNullOrWhiteSpace(cfg.Language) ? "ru" : cfg.Language.Trim().ToLowerInvariant();
-        var langRule = language.StartsWith("en", StringComparison.OrdinalIgnoreCase)
-            ? "Write all lines in English."
-            : $"Write all lines in language '{language}' (Russian if 'ru').";
+        var language = string.IsNullOrWhiteSpace(cfg.Language) ? "en" : cfg.Language.Trim().ToLowerInvariant();
+        var langName = DialoguePromptBuilder.ResolveLanguageDisplayName(language);
+        var langRule = $"Write all lines strictly in {langName}.";
 
         var systemPrompt =
             $"You write brief atmospheric ambient remarks spoken aloud by medieval villagers passing by in Medieval Dynasty.\n" +

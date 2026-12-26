@@ -103,7 +103,7 @@ public sealed class ConfigTests
         Assert.True(cfg.EnableSocialAndProactiveEvents);
         Assert.True(cfg.EnableAmbientChatter);
         Assert.Equal(32000, cfg.MaxPromptContextChars);
-        Assert.Equal("ru", cfg.Language);
+        Assert.Equal("en", cfg.Language);
         Assert.Equal(10, cfg.SlidingWindowTurns);
         Assert.Equal(14, cfg.SummaryTriggerTurns);
         Assert.Equal(0x09, cfg.FreeTextToggleHotkeyVk);
@@ -128,6 +128,42 @@ public sealed class ConfigTests
         Assert.Equal(string.Empty, cfg.TtsApiKey);
         Assert.Equal(string.Empty, cfg.SttApiKey);
         Assert.Empty(cfg.ProviderApiKeys);
+    }
+
+    [Fact]
+    public void LocalizationDefaults_EnglishByDefaultAndAll18LanguagesSupported()
+    {
+        var enFallbacks = CerebrumConfig.CreateDefaultFallbackReplies("en");
+        var deFallbacks = CerebrumConfig.CreateDefaultFallbackReplies("de");
+        var ruFallbacks = CerebrumConfig.CreateDefaultFallbackReplies("ru");
+
+        Assert.All(enFallbacks, line => Assert.DoesNotMatch("[\u0400-\u04FF]", line));
+        Assert.All(deFallbacks, line => Assert.DoesNotMatch("[\u0400-\u04FF]", line));
+        Assert.All(ruFallbacks, line => Assert.Matches("[\u0400-\u04FF]", line));
+        Assert.True(CerebrumConfig.AreDefaultFallbackReplies(enFallbacks));
+        Assert.True(CerebrumConfig.AreDefaultFallbackReplies(ruFallbacks));
+
+        string[] supportedCodes =
+        [
+            "en", "ru", "de", "fr", "es", "pl", "pt-br", "it", "cs",
+            "uk", "tr", "hu", "nl", "sv", "ja", "ko", "zh-cn", "zh-tw"
+        ];
+        foreach (string code in supportedCodes)
+        {
+            string displayName = Cerebrum.Core.Prompts.DialoguePromptBuilder.ResolveLanguageDisplayName(code);
+            string instruction = Cerebrum.Core.Prompts.DialoguePromptBuilder.ResolveLanguageInstruction(code);
+            Assert.False(string.IsNullOrWhiteSpace(displayName));
+            Assert.Contains(displayName, instruction, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Verify EN prompt has zero Cyrillic leakage even with unspecified Oxbow/Valley settlement.
+        var cfg = CerebrumConfig.CreateDefault();
+        var builder = new Cerebrum.Core.Prompts.DialoguePromptBuilder(cfg);
+        var npc = new Cerebrum.Core.Contracts.NpcProfile("npc_1", "Rajner", "Farmer", "Valley", 0, 50, Age: 55);
+        var world = new Cerebrum.Core.Contracts.WorldContext("slot_1", "Autumn", 1, 2, TimeOfDay: "10:00 (Morning)", Weather: "Sunny (18°C)", RegionName: "Oxbow");
+        var payload = builder.Build(npc, world, null, null, null, "Hello!");
+        string allSystem = string.Join("\n", payload.Messages.Where(m => m.Role == Cerebrum.Core.Contracts.ChatRole.System).Select(m => m.Content));
+        Assert.DoesNotMatch("[\u0400-\u04FF]", allSystem);
     }
 
     [Fact]

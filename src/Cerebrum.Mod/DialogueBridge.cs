@@ -924,7 +924,7 @@ public sealed class DialogueBridge : IDisposable
                 {
                     // Responses with finish_reason=tool_calls often contain no assistant text at all.
                     // Ask the model for the actual in-character line in a follow-up call with tools disabled.
-                    bool useRuNote = (cfg.Language ?? "ru").StartsWith("ru", StringComparison.OrdinalIgnoreCase);
+                    bool useRuNote = (cfg.Language ?? "en").StartsWith("ru", StringComparison.OrdinalIgnoreCase);
                     string outcomeText = toolOutcomes.Count > 0 ? string.Join("; ", toolOutcomes) : "none";
                     string followUpNote = useRuNote
                         ? $"Служебное примечание: действия инструментов уже выполнены ({outcomeText}). Не вызывай инструменты снова. Ответь персонажу естественной репликой на последнее сообщение игрока и не упоминай это примечание."

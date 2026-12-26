@@ -557,28 +557,39 @@ public sealed partial class DialoguePromptBuilder
         if (string.IsNullOrWhiteSpace(sanitizedSettlement) ||
             string.Equals(sanitizedSettlement, "Valley", StringComparison.OrdinalIgnoreCase))
         {
+            bool isRu = CerebrumStrings.IsRussian(language);
             var regionTrimmed = world.RegionName?.Trim();
             if (string.Equals(regionTrimmed, "Oxbow", StringComparison.OrdinalIgnoreCase))
             {
-                sb.AppendLine(
-                    "Settlement: Local Oxbow village (exact name unspecified — NEVER call the village itself \"Valley\" and NEVER mention Valley settlements; " +
-                    "when unsure, say \"наша деревня\" / \"это поселение\" / \"здесь\" or \"our village\" / \"this settlement\" / \"here\". " +
-                    "Known Oxbow (Оксхолл) settlements: Piastovia (Пястовия — main town with the largest market), Klonica, Ostoya, Skauki).");
+                sb.AppendLine(isRu
+                    ? "Settlement: Local Oxbow village (exact name unspecified — NEVER call the village itself \"Valley\" and NEVER mention Valley settlements; " +
+                      "when unsure, say \"наша деревня\" / \"это поселение\" / \"здесь\". " +
+                      "Known Oxbow (Оксхолл) settlements: Piastovia (Пястовия — main town with the largest market), Klonica, Ostoya, Skauki)."
+                    : "Settlement: Local Oxbow village (exact name unspecified — NEVER call the village itself \"Valley\" and NEVER mention Valley settlements; " +
+                      "when unsure, say \"our village\" / \"this settlement\" / \"here\". " +
+                      "Known Oxbow settlements: Piastovia (main town with the largest market), Klonica, Ostoya, Skauki).");
             }
             else if (string.Equals(regionTrimmed, "Valley", StringComparison.OrdinalIgnoreCase))
             {
-                sb.AppendLine(
-                    "Settlement: Local Valley village (exact name unspecified — NEVER call the village itself \"Valley\" and NEVER mention Oxbow settlements; " +
-                    "when unsure, say \"наша деревня\" / \"это поселение\" / \"здесь\" or \"our village\" / \"this settlement\" / \"here\". " +
-                    "Known Valley settlements: Gostovia, Borowo, Baranica, Tutki, Rolnica, Denica, Lesnica, Jezerica, Hornica, Branica).");
+                sb.AppendLine(isRu
+                    ? "Settlement: Local Valley village (exact name unspecified — NEVER call the village itself \"Valley\" and NEVER mention Oxbow settlements; " +
+                      "when unsure, say \"наша деревня\" / \"это поселение\" / \"здесь\". " +
+                      "Known Valley settlements: Gostovia, Borowo, Baranica, Tutki, Rolnica, Denica, Lesnica, Jezerica, Hornica, Branica)."
+                    : "Settlement: Local Valley village (exact name unspecified — NEVER call the village itself \"Valley\" and NEVER mention Oxbow settlements; " +
+                      "when unsure, say \"our village\" / \"this settlement\" / \"here\". " +
+                      "Known Valley settlements: Gostovia, Borowo, Baranica, Tutki, Rolnica, Denica, Lesnica, Jezerica, Hornica, Branica).");
             }
             else
             {
-                sb.AppendLine(
-                    "Settlement: Local village (exact name unspecified — NEVER call the village itself \"Valley\" and NEVER guess a town or village name from the other map; " +
-                    "when unsure, say \"наша деревня\" / \"это поселение\" / \"здесь\" or \"our village\" / \"this settlement\" / \"here\". " +
-                    "Known Valley settlements: Gostovia, Borowo, Baranica, Tutki, Rolnica, Denica, Lesnica, Jezerica, Hornica, Branica. " +
-                    "Known Oxbow (Оксхолл) settlements: Piastovia (Пястовия — main town with the largest market), Klonica, Ostoya, Skauki).");
+                sb.AppendLine(isRu
+                    ? "Settlement: Local village (exact name unspecified — NEVER call the village itself \"Valley\" and NEVER guess a town or village name from the other map; " +
+                      "when unsure, say \"наша деревня\" / \"это поселение\" / \"здесь\". " +
+                      "Known Valley settlements: Gostovia, Borowo, Baranica, Tutki, Rolnica, Denica, Lesnica, Jezerica, Hornica, Branica. " +
+                      "Known Oxbow (Оксхолл) settlements: Piastovia (Пястовия — main town with the largest market), Klonica, Ostoya, Skauki)."
+                    : "Settlement: Local village (exact name unspecified — NEVER call the village itself \"Valley\" and NEVER guess a town or village name from the other map; " +
+                      "when unsure, say \"our village\" / \"this settlement\" / \"here\". " +
+                      "Known Valley settlements: Gostovia, Borowo, Baranica, Tutki, Rolnica, Denica, Lesnica, Jezerica, Hornica, Branica. " +
+                      "Known Oxbow settlements: Piastovia (main town with the largest market), Klonica, Ostoya, Skauki).");
             }
         }
         else
@@ -1094,9 +1105,36 @@ public sealed partial class DialoguePromptBuilder
         return ChatRole.Assistant;
     }
 
-    private static string ResolveLanguageInstruction(string? language)
+    public static string ResolveLanguageDisplayName(string? language)
     {
-        var code = (language ?? "ru").Trim().ToLowerInvariant();
+        var code = string.IsNullOrWhiteSpace(language) ? "en" : language.Trim().ToLowerInvariant();
+        return code switch
+        {
+            "en" or "en-us" or "en-gb" or "english" => "English",
+            "ru" or "ru-ru" or "russian" => "Russian",
+            "de" or "de-de" or "german" => "German",
+            "fr" or "fr-fr" or "french" => "French",
+            "es" or "es-es" or "es-419" or "spanish" => "Spanish",
+            "pl" or "pl-pl" or "polish" => "Polish",
+            "pt" or "pt-br" or "pt-pt" or "portuguese" => "Brazilian Portuguese",
+            "it" or "it-it" or "italian" => "Italian",
+            "cs" or "cs-cz" or "czech" => "Czech",
+            "uk" or "uk-ua" or "ukrainian" => "Ukrainian",
+            "tr" or "tr-tr" or "turkish" => "Turkish",
+            "hu" or "hu-hu" or "hungarian" => "Hungarian",
+            "nl" or "nl-nl" or "dutch" => "Dutch",
+            "sv" or "sv-se" or "swedish" => "Swedish",
+            "ja" or "ja-jp" or "japanese" => "Japanese",
+            "ko" or "ko-kr" or "korean" => "Korean",
+            "zh" or "zh-cn" or "zh-hans" or "simplified chinese" => "Simplified Chinese",
+            "zh-tw" or "zh-hant" or "traditional chinese" => "Traditional Chinese",
+            _ => code
+        };
+    }
+
+    public static string ResolveLanguageInstruction(string? language)
+    {
+        var code = string.IsNullOrWhiteSpace(language) ? "en" : language.Trim().ToLowerInvariant();
         return code switch
         {
             "ru" or "ru-ru" or "russian" =>
@@ -1104,16 +1142,8 @@ public sealed partial class DialoguePromptBuilder
                 "Always write all NPC names, your own name, and villagers' names in Cyrillic (never leave Latin letters inside Russian speech).",
             "en" or "en-us" or "en-gb" or "english" =>
                 "CRITICAL: Always reply STRICTLY in English, even if the player writes in Russian or another language.",
-            "pl" or "pl-pl" or "polish" =>
-                "CRITICAL: Always reply STRICTLY in Polish, even if the player writes in another language.",
-            "de" or "de-de" or "german" =>
-                "CRITICAL: Always reply STRICTLY in German, even if the player writes in another language.",
-            "fr" or "fr-fr" or "french" =>
-                "CRITICAL: Always reply STRICTLY in French, even if the player writes in another language.",
-            "es" or "es-es" or "spanish" =>
-                "CRITICAL: Always reply STRICTLY in Spanish, even if the player writes in another language.",
             _ =>
-                $"CRITICAL: Always reply STRICTLY in the language matching code '{code}', even if the player writes in another language."
+                $"CRITICAL: Always reply STRICTLY in {ResolveLanguageDisplayName(code)}, even if the player writes in another language."
         };
     }
 

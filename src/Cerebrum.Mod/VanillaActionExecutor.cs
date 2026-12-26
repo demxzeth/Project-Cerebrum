@@ -69,7 +69,7 @@ public sealed class VanillaActionExecutor
         _rumorService = rumorService;
         _overlay = overlay;
         _inGameDayProvider = inGameDayProvider ?? (() => 1.0);
-        _configSnapshotProvider = configSnapshotProvider ?? (() => new CerebrumConfig { Language = _languageProvider() ?? "ru" });
+        _configSnapshotProvider = configSnapshotProvider ?? (() => new CerebrumConfig { Language = _languageProvider() ?? "en" });
     }
 
     public void ClearSessionModifiers()

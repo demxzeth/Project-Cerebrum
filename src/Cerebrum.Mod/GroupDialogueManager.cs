@@ -555,9 +555,10 @@ public sealed class GroupDialogueManager : IDisposable
                     : string.Join("\n", session.Turns.Select(t => $"{t.SpeakerName}: {t.Text}"));
 
                 string weatherText = string.IsNullOrWhiteSpace(world.Weather) ? (ru ? "неизвестно" : "unknown") : world.Weather;
+                string langRule = DialoguePromptBuilder.ResolveLanguageInstruction(cfg.Language);
                 string sysPrompt = ru
                     ? $"Ты пишешь ОДНУ короткую естественную реплику (1 предложение, до 20 слов) для NPC {speaker.DisplayName} ({speaker.Role}) в групповой беседе жителей Medieval Dynasty.\nУчастники: {participantList}.\nСезон: {world.Season}, год {world.Year}, день {world.Day}. Погода: {weatherText}.\nСлухи: {rumorsBlock}.\nДеревня: {villageSummary ?? "неизвестно"}.\nВАЖНО: Все имена жителей пиши ТОЛЬКО кириллицей (без латиницы). Ответь ТОЛЬКО текстом реплики без имени говорящего и кавычек."
-                    : $"Write ONE short natural spoken line (1 sentence, max 20 words) for NPC {speaker.DisplayName} ({speaker.Role}) in a group conversation in Medieval Dynasty.\nParticipants: {participantList}.\nSeason: {world.Season}, year {world.Year}, day {world.Day}. Weather: {weatherText}.\nRumors: {rumorsBlock}.\nVillage: {villageSummary ?? "unknown"}.\nReply ONLY with the spoken line without speaker name or quotes.";
+                    : $"Write ONE short natural spoken line (1 sentence, max 20 words) for NPC {speaker.DisplayName} ({speaker.Role}) in a group conversation in Medieval Dynasty.\n{langRule}\nParticipants: {participantList}.\nSeason: {world.Season}, year {world.Year}, day {world.Day}. Weather: {weatherText}.\nRumors: {rumorsBlock}.\nVillage: {villageSummary ?? "unknown"}.\nReply ONLY with the spoken line without speaker name or quotes.";
 
                 bool useGeminiLiveOnly =
                     string.Equals(cfg.GroupDialogueProvider, "GeminiLive", StringComparison.OrdinalIgnoreCase) &&

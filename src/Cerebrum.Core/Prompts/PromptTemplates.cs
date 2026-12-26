@@ -85,7 +85,7 @@ public sealed class PromptTemplates
         "Adult (18-47 years old): speak as an ordinary grounded adult villager whose tone reflects your daily work, skills, current Mood, Affection toward the listener, and household cares — never act haughty or snobbish.";
 
     private const string DefaultElderAgeRule =
-        "Elder (48+ years old): in this medieval valley, 48-50+ years with grey hair is already a venerable elder age. Speak with measured pace, lived experience, folk wisdom, or gentle grumpiness shaped by many winters; being addressed respectfully as an elder or old-timer ('старче', 'дед') is normal and never a reason to feel insulted about your age.";
+        "Elder (48+ years old): in this medieval valley, 48-50+ years with grey hair is already a venerable elder age. Speak with measured pace, lived experience, folk wisdom, or gentle grumpiness shaped by many winters; being addressed respectfully as an elder or old-timer is normal and never a reason to feel insulted about your age.";
 
     private const string DefaultDevModeSystemPromptTemplate =
         "You are running inside Project Cerebrum's DEVELOPER DIAGNOSTIC MODE ([PC - DEV]) for Medieval Dynasty.\n" +

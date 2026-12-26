@@ -1,7 +1,7 @@
 {
   "id": "com.projectcerebrum.medievaldynasty",
   "name": "Project Cerebrum",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "author": "demxzeth",
   "description": "Dynamic LLM-powered conversations with memory for NPCs in Medieval Dynasty.",
   "dependencies": [],

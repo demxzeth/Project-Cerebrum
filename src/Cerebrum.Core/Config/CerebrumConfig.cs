@@ -153,7 +153,7 @@ public sealed class CerebrumConfig
 
     public int MaxPromptContextChars { get; set; } = 32000;
 
-    public string Language { get; set; } = "ru";
+    public string Language { get; set; } = "en";
 
     public int SlidingWindowTurns { get; set; } = 10;
 
@@ -558,7 +558,7 @@ public sealed class CerebrumConfig
         StreamConnectTimeoutSeconds = Math.Clamp(StreamConnectTimeoutSeconds, 3, 300);
         StreamTotalTimeoutSeconds = Math.Clamp(StreamTotalTimeoutSeconds, StreamConnectTimeoutSeconds, 600);
         MaxPromptContextChars = Math.Max(1024, MaxPromptContextChars);
-        Language = string.IsNullOrWhiteSpace(Language) ? "ru" : Language.Trim().ToLowerInvariant();
+        Language = string.IsNullOrWhiteSpace(Language) ? "en" : Language.Trim().ToLowerInvariant();
         SlidingWindowTurns = Math.Clamp(SlidingWindowTurns, 1, 100);
         SummaryTriggerTurns = Math.Max(SlidingWindowTurns, SummaryTriggerTurns);
         MaxRetries = Math.Clamp(MaxRetries, 0, 10);
@@ -663,27 +663,39 @@ public sealed class CerebrumConfig
 
     public static List<string> CreateDefaultFallbackReplies(string? language)
     {
-        if (!string.IsNullOrWhiteSpace(language) &&
-            language.Trim().StartsWith("en", StringComparison.OrdinalIgnoreCase))
+        if (Localization.CerebrumStrings.IsRussian(language))
         {
             return
             [
-                "Forgive me, my thoughts wandered for a moment. Speak again, traveler.",
-                "The wind in the valley carries words away today... What were you saying?",
-                "A long day's work dulls the mind. Give me a moment and ask once more.",
-                "Hmm... I seem to have lost the thread of our talk. Pray, repeat yourself.",
-                "May the hearth stay warm, friend, though I barely caught your meaning."
+                "Прости, путник, мысли мои на миг унеслись прочь. Повтори, о чём ты говорил?",
+                "Ветер сегодня в долине сильный — слова сносит. Не расслышал тебя толком.",
+                "Долгий день в трудах утомил голову... Скажи ещё раз, мил человек.",
+                "Хм... запамятовал, к чему мы вели речь. Повтори, будь добр.",
+                "Много забот нынче на дворе, не сразу уловил твои слова."
             ];
         }
 
         return
         [
-            "Прости, путник, мысли мои на миг унеслись прочь. Повтори, о чём ты говорил?",
-            "Ветер сегодня в долине сильный — слова сносит. Не расслышал тебя толком.",
-            "Долгий день в трудах утомил голову... Скажи ещё раз, мил человек.",
-            "Хм... запамятовал, к чему мы вели речь. Повтори, будь добр.",
-            "Много забот нынче на дворе, не сразу уловил твои слова."
+            "Forgive me, my thoughts wandered for a moment. Speak again, traveler.",
+            "The wind in the valley carries words away today... What were you saying?",
+            "A long day's work dulls the mind. Give me a moment and ask once more.",
+            "Hmm... I seem to have lost the thread of our talk. Pray, repeat yourself.",
+            "May the hearth stay warm, friend, though I barely caught your meaning."
         ];
+    }
+
+    public static bool AreDefaultFallbackReplies(IReadOnlyList<string>? replies)
+    {
+        if (replies is null || replies.Count == 0)
+        {
+            return true;
+        }
+
+        var ruDefaults = CreateDefaultFallbackReplies("ru");
+        var enDefaults = CreateDefaultFallbackReplies("en");
+        return replies.SequenceEqual(ruDefaults, StringComparer.Ordinal) ||
+               replies.SequenceEqual(enDefaults, StringComparer.Ordinal);
     }
 
     public CerebrumConfig CreateSnapshot() => CloneConfig();
